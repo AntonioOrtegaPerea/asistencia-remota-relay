@@ -6,6 +6,7 @@
   const PEERS_KEY = "ao_remote_peers_v1";
   const DELETED_KEY = "ao_remote_deleted_v1";
   const RELAY_KEY = "ao_remote_relay_url_v1";
+  const COLLAPSED_GROUPS_KEY = "ao_collapsed_groups_v1";
 
   // Tipos de mensaje binarios (idénticos a remote_desk/protocol.py)
   const MSG_HELLO = 0x01;
@@ -24,9 +25,10 @@
   const FILE_CHUNK_SIZE = 64 * 1024;
 
   const QUALITY_PRESETS = {
-    low: { quality: 60, scale: 0.80, fps: 20 },
-    mid: { quality: 78, scale: 1.00, fps: 28 },
-    high: { quality: 88, scale: 1.00, fps: 30 },
+    slow: { quality: 34, scale: 0.50, fps: 10 },
+    low: { quality: 46, scale: 0.60, fps: 30 },
+    mid: { quality: 60, scale: 0.72, fps: 30 },
+    high: { quality: 80, scale: 0.90, fps: 30 },
   };
 
   const encoder = new TextEncoder();
@@ -111,6 +113,7 @@
         relayUrl: relayUrl || defaultRelayUrl(),
         password: remember ? password : "",
         favorite: false,
+        group: "",
         notes: "",
         lastConnected: now,
         updated_at: nowMs,
@@ -139,6 +142,37 @@
   let syncPending = false;
   let presenceInProgress = false;
   const peerPresence = {}; // { "915-520-915": "online" | "busy" | "offline" }
+  const peerOnlineSince = {}; // { "915-520-915": epochSeconds }
+
+  function formatDuration(seconds) {
+    if (seconds == null || !isFinite(seconds)) return "";
+    const total = Math.max(0, Math.floor(seconds));
+    if (total < 60) return `${total}s`;
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    if (mins < 60) return mins < 5 ? `${mins}m ${String(secs).padStart(2, "0")}s` : `${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    const remM = mins % 60;
+    if (hrs < 24) return `${hrs}h ${String(remM).padStart(2, "0")}m`;
+    const days = Math.floor(hrs / 24);
+    const remH = hrs % 24;
+    return `${days}d ${remH}h`;
+  }
+
+  function loadCollapsedGroups() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(COLLAPSED_GROUPS_KEY) || "{}");
+      return raw && typeof raw === "object" ? raw : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveCollapsedGroups(map) {
+    try {
+      localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(map));
+    } catch {}
+  }
 
   async function refreshPresence() {
     if (presenceInProgress || connected) return;
@@ -173,8 +207,20 @@
               try {
                 const msg = JSON.parse(ev.data);
                 if (msg.type === "presence_status" && msg.statuses) {
+                  const nowSec = Date.now() / 1000;
+                  const upMap = (msg.uptime_seconds && typeof msg.uptime_seconds === "object") ? msg.uptime_seconds : {};
                   for (const id of ids) {
-                    peerPresence[id] = msg.statuses[id] || "offline";
+                    const st = msg.statuses[id] || "offline";
+                    peerPresence[id] = st;
+                    if (st === "online" || st === "busy") {
+                      if (typeof upMap[id] === "number" && isFinite(upMap[id])) {
+                        peerOnlineSince[id] = nowSec - Math.max(0, upMap[id]);
+                      } else if (peerOnlineSince[id] == null) {
+                        peerOnlineSince[id] = nowSec;
+                      }
+                    } else {
+                      delete peerOnlineSince[id];
+                    }
                   }
                 }
               } catch {}
@@ -208,6 +254,7 @@
       relay_url: p.relayUrl || defaultRelayUrl(),
       password: p.password || "",
       favorite: !!p.favorite,
+      group: String(p.group || ""),
       notes: p.notes || "",
       last_connected: p.lastConnected || "",
       connect_count: Number(p.connectCount || 1),
@@ -239,6 +286,7 @@
         relayUrl: String(item.relay_url || defaultRelayUrl()),
         password: String(item.password || ""),
         favorite: !!item.favorite,
+        group: String(item.group || ""),
         notes: String(item.notes || ""),
         lastConnected: String(item.last_connected || ""),
         connectCount: Number(item.connect_count || 0),
@@ -424,6 +472,7 @@
   let ws = null;
   let cipher = null;
   let sendChain = Promise.resolve();
+  let recvChain = Promise.resolve();
   let connected = false;
   let pingTimer = null;
   let activeSessionMeta = null;
@@ -432,13 +481,28 @@
   const fbCanvas = document.createElement("canvas");
   const fbCtx = fbCanvas.getContext("2d", { alpha: false });
   let hasFrame = false;
+  let baseRect = { x: 0, y: 0, w: 1, h: 1 };
   let drawRect = { x: 0, y: 0, w: 1, h: 1 };
+  let zoomScale = 1.0;
+  let panX = 0;
+  let panY = 0;
+  const MIN_ZOOM = 1.0;
+  const MAX_ZOOM = 4.5;
   let cursorNorm = { x: 0.5, y: 0.5 };
   let trackpadMode = true; // Trackpad por defecto: ideal para iPhone!
   let forceRotate90 = false; // Permite horizontal incluso con el bloqueo de giro del iPhone activado
   let fillHorizontalFull = true; // En horizontal ocupa 100% de ancho y 100% de alto sin franjas negras
   let immersiveMode = false;
   let lastMoveSent = 0;
+  let pendingMoveEv = null;
+  let moveFlushTimer = null;
+  let decodeQueue = [];
+  let decodingActive = false;
+  let helloReceived = false;
+  let startupRescueTimer = null;
+  let startupFailTimer = null;
+  let autoSlowTier = 0;
+  let highLatCount = 0;
 
   async function decodeJpegBitmap(jpegUint8) {
     const blob = new Blob([jpegUint8], { type: "image/jpeg" });
@@ -485,21 +549,145 @@
     if (!connected) return;
     if (ev.kind === "mouse_move") {
       const now = performance.now();
-      if (now - lastMoveSent < 14) return;
+      if (now - lastMoveSent < 25) {
+        pendingMoveEv = ev;
+        if (!moveFlushTimer) {
+          moveFlushTimer = setTimeout(() => {
+            moveFlushTimer = null;
+            const nextEv = pendingMoveEv;
+            pendingMoveEv = null;
+            if (nextEv && connected) {
+              lastMoveSent = performance.now();
+              queueEncryptedSend(packJson(MSG_INPUT, nextEv));
+            }
+          }, 25);
+        }
+        return;
+      }
+      pendingMoveEv = null;
       lastMoveSent = now;
+    } else if (ev.kind === "mouse_down" || ev.kind === "mouse_up" || ev.kind === "mouse_wheel") {
+      // Clics/rueda llevan coordenadas exactas: descarta mouse_move atrasado para cero lag
+      pendingMoveEv = null;
     }
     queueEncryptedSend(packJson(MSG_INPUT, ev));
   }
 
   // =========================================================================
-  // Renderizado Canvas + Cursor Trackpad
+  // Renderizado Canvas + Zoom 2 dedos + Pan + Cursor Trackpad
   // =========================================================================
   const canvas = $("remote-canvas");
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: false });
+  let rafRenderPending = false;
+
+  function updateZoomUi() {
+    const zoomed = zoomScale > 1.03;
+    const label = `🔍 ${zoomScale.toFixed(1)}x`;
+    const topBtn = $("btn-zoom-reset");
+    const floatBtn = $("floating-zoom-btn");
+    if (topBtn) {
+      topBtn.textContent = label;
+      topBtn.classList.toggle("hidden", !zoomed);
+    }
+    if (floatBtn) {
+      floatBtn.textContent = `${label} ✕`;
+      floatBtn.classList.toggle("hidden", !(zoomed && immersiveMode));
+    }
+  }
+
+  function resetZoom() {
+    zoomScale = 1.0;
+    panX = 0;
+    panY = 0;
+    updateZoomUi();
+    scheduleRenderCanvas();
+  }
+
+  function computeBaseRect(cw, ch, iw, ih) {
+    if (forceRotate90) {
+      if (fillHorizontalFull) {
+        return { x: 0, y: 0, w: cw, h: ch };
+      }
+      const scale = Math.min(cw / ih, ch / iw);
+      const dw = Math.max(1, Math.round(ih * scale));
+      const dh = Math.max(1, Math.round(iw * scale));
+      return { x: Math.floor((cw - dw) / 2), y: Math.floor((ch - dh) / 2), w: dw, h: dh };
+    }
+    const isLandscape = cw > ch;
+    if (isLandscape && fillHorizontalFull) {
+      return { x: 0, y: 0, w: cw, h: ch };
+    }
+    const scale = Math.min(cw / iw, ch / ih);
+    const dw = Math.max(1, Math.round(iw * scale));
+    const dh = Math.max(1, Math.round(ih * scale));
+    return { x: Math.floor((cw - dw) / 2), y: Math.floor((ch - dh) / 2), w: dw, h: dh };
+  }
+
+  function computeZoomedDrawRect(cw, ch, bRect) {
+    const zw = Math.max(1, bRect.w * zoomScale);
+    const zh = Math.max(1, bRect.h * zoomScale);
+
+    if (zoomScale <= 1.01) {
+      panX = 0;
+      panY = 0;
+      return { x: bRect.x, y: bRect.y, w: bRect.w, h: bRect.h };
+    }
+
+    let x = bRect.x + panX;
+    let y = bRect.y + panY;
+
+    if (zw <= cw) {
+      x = Math.floor((cw - zw) / 2);
+      panX = x - bRect.x;
+    } else {
+      const minX = cw - zw;
+      const maxX = 0;
+      if (x < minX) x = minX;
+      if (x > maxX) x = maxX;
+      panX = x - bRect.x;
+    }
+
+    if (zh <= ch) {
+      y = Math.floor((ch - zh) / 2);
+      panY = y - bRect.y;
+    } else {
+      const minY = ch - zh;
+      const maxY = 0;
+      if (y < minY) y = minY;
+      if (y > maxY) y = maxY;
+      panY = y - bRect.y;
+    }
+
+    return { x, y, w: zw, h: zh };
+  }
+
+  function ensureCursorVisibleWhenZoomed() {
+    if (zoomScale <= 1.03 || !hasFrame) return;
+    const cw = canvas.width;
+    const ch = canvas.height;
+    const u = forceRotate90 ? (1 - cursorNorm.y) : cursorNorm.x;
+    const v = forceRotate90 ? cursorNorm.x : cursorNorm.y;
+    const px = drawRect.x + u * drawRect.w;
+    const py = drawRect.y + v * drawRect.h;
+    const margin = Math.min(cw, ch) * 0.14;
+    if (px < margin) panX += (margin - px);
+    else if (px > cw - margin) panX -= (px - (cw - margin));
+    if (py < margin) panY += (margin - py);
+    else if (py > ch - margin) panY -= (py - (ch - margin));
+  }
+
+  function scheduleRenderCanvas() {
+    if (rafRenderPending) return;
+    rafRenderPending = true;
+    requestAnimationFrame(() => {
+      rafRenderPending = false;
+      renderCanvas();
+    });
+  }
 
   function resizeCanvas() {
     const wrap = $("canvas-wrap");
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
     const w = wrap.clientWidth || window.innerWidth;
     const h = wrap.clientHeight || window.innerHeight;
     canvas.width = Math.max(1, Math.floor(w * dpr));
@@ -516,31 +704,22 @@
 
     const iw = fbCanvas.width;
     const ih = fbCanvas.height;
+    baseRect = computeBaseRect(cw, ch, iw, ih);
+    drawRect = computeZoomedDrawRect(cw, ch, baseRect);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = zoomScale > 1.2 ? "high" : "medium";
 
     if (forceRotate90) {
-      // Rota el escritorio 90° horarios para aprovechar la pantalla completa en horizontal
-      let dw, dh, ox, oy;
-      if (fillHorizontalFull) {
-        dw = ch;
-        dh = cw;
-        ox = 0;
-        oy = 0;
-      } else {
-        const scale = Math.min(cw / ih, ch / iw);
-        dw = Math.max(1, Math.round(iw * scale));
-        dh = Math.max(1, Math.round(ih * scale));
-        ox = Math.floor((cw - dh) / 2);
-        oy = Math.floor((ch - dw) / 2);
-      }
-      drawRect = { x: ox, y: oy, w: dh, h: dw };
-
+      // Rota el escritorio 90° horarios manteniendo soporte completo de zoom y pan
       ctx.save();
-      ctx.translate(cw / 2, ch / 2);
+      ctx.translate(drawRect.x + drawRect.w / 2, drawRect.y + drawRect.h / 2);
       ctx.rotate(Math.PI / 2);
-      ctx.drawImage(fbCanvas, -dw / 2, -dh / 2, dw, dh);
+      const rotW = drawRect.h;
+      const rotH = drawRect.w;
+      ctx.drawImage(fbCanvas, -rotW / 2, -rotH / 2, rotW, rotH);
       if (trackpadMode) {
-        const px = -dw / 2 + cursorNorm.x * dw;
-        const py = -dh / 2 + cursorNorm.y * dh;
+        const px = -rotW / 2 + cursorNorm.x * rotW;
+        const py = -rotH / 2 + cursorNorm.y * rotH;
         ctx.beginPath();
         ctx.arc(px, py, 9, 0, Math.PI * 2);
         ctx.strokeStyle = "#38bdf8";
@@ -551,29 +730,12 @@
       return;
     }
 
-    const isLandscape = cw > ch;
-    let ox, oy, dw, dh;
-    if (isLandscape && fillHorizontalFull) {
-      // En horizontal ocupa el 100% del ancho y el 100% del alto (full screen sin franjas negras)
-      ox = 0;
-      oy = 0;
-      dw = cw;
-      dh = ch;
-    } else {
-      const scale = Math.min(cw / iw, ch / ih);
-      dw = Math.max(1, Math.round(iw * scale));
-      dh = Math.max(1, Math.round(ih * scale));
-      ox = Math.floor((cw - dw) / 2);
-      oy = Math.floor((ch - dh) / 2);
-    }
-    drawRect = { x: ox, y: oy, w: dw, h: dh };
-
-    ctx.drawImage(fbCanvas, ox, oy, dw, dh);
+    ctx.drawImage(fbCanvas, drawRect.x, drawRect.y, drawRect.w, drawRect.h);
 
     // En modo Trackpad dibuja un aro guía sutil para ver la posición exacta del puntero
     if (trackpadMode) {
-      const px = ox + cursorNorm.x * dw;
-      const py = oy + cursorNorm.y * dh;
+      const px = drawRect.x + cursorNorm.x * drawRect.w;
+      const py = drawRect.y + cursorNorm.y * drawRect.h;
       ctx.save();
       ctx.beginPath();
       ctx.arc(px, py, 9, 0, Math.PI * 2);
@@ -606,6 +768,7 @@
     immersiveMode = !!enabled;
     $("viewer-view").classList.toggle("immersive", immersiveMode);
     $("floating-controls-btn").classList.toggle("hidden", !immersiveMode);
+    updateZoomUi();
     setTimeout(resizeCanvas, 40);
     setTimeout(resizeCanvas, 220);
   }
@@ -721,11 +884,18 @@
         if (msg.type === "paired") {
           cipher = new AOCrypto.E2ECipher(derivedKeys.encKey);
           sendChain = Promise.resolve();
+          recvChain = Promise.resolve();
+          decodeQueue = [];
+          decodingActive = false;
+          helloReceived = false;
+          autoSlowTier = 0;
+          highLatCount = 0;
           connected = true;
           statsStart = performance.now();
           frameCount = 0;
           bytesCount = 0;
           setViewerStatus("ok", alias || normId);
+          $("viewer-overlay-msg").textContent = "Túnel cifrado listo. Esperando imagen del PC remoto...";
           // Si ya está el iPhone en horizontal al conectar, entra directo en pantalla completa full
           if (window.innerWidth > window.innerHeight) {
             setImmersive(true);
@@ -733,6 +903,26 @@
           pingTimer = setInterval(() => {
             if (connected) queueEncryptedSend(packPing(Math.round(performance.now())));
           }, 2500);
+          // Watchdog de arranque para redes 4G/ADSL lentas o equipos colgados
+          if (startupRescueTimer) clearTimeout(startupRescueTimer);
+          if (startupFailTimer) clearTimeout(startupFailTimer);
+          startupRescueTimer = setTimeout(() => {
+            if (connected && !hasFrame) {
+              $("viewer-overlay-msg").textContent = "Conexión lenta detectada — pidiendo imagen ligera...";
+              queueEncryptedSend(packJson(MSG_SETTINGS, QUALITY_PRESETS.slow));
+            }
+          }, 3800);
+          startupFailTimer = setTimeout(() => {
+            if (connected && !hasFrame) {
+              setViewerStatus(
+                "err",
+                helloReceived
+                  ? "Conectado al PC remoto pero no llega vídeo (red muy saturada o PC bloqueado). Pulsa Salir y reintenta."
+                  : "El equipo remoto no respondió al saludo (conexión zombi o sin red). Reintenta en unos segundos."
+              );
+              cleanupSocketOnly();
+            }
+          }, 14500);
           return;
         }
         if (msg.type === "peer_disconnected") {
@@ -741,9 +931,86 @@
           return;
         }
       } else {
-        await handleBinaryPacket(new Uint8Array(event.data));
+        const rawPkt = new Uint8Array(event.data);
+        recvChain = recvChain
+          .then(() => handleBinaryPacket(rawPkt))
+          .catch(() => {});
       }
     };
+  }
+
+  function enqueueDecodeJob(job) {
+    if (job.kind === "full") {
+      // Si llega un keyframe completo más nuevo, descarta frames anteriores aún sin decodificar (cero lag)
+      while (decodeQueue.length > 0) {
+        const old = decodeQueue.shift();
+        if (old && old.tsMs != null && !old.acked) {
+          queueEncryptedSend(packFrameAck(old.tsMs));
+        }
+      }
+      // ACK inmediato para mantener el pipelining fluido sobre Relay con RTT alto
+      queueEncryptedSend(packFrameAck(job.tsMs));
+      job.acked = true;
+    } else if (decodeQueue.length < 2) {
+      queueEncryptedSend(packFrameAck(job.tsMs));
+      job.acked = true;
+    }
+    decodeQueue.push(job);
+    if (!decodingActive) {
+      drainDecodeQueue();
+    }
+  }
+
+  async function drainDecodeQueue() {
+    if (decodingActive) return;
+    decodingActive = true;
+    try {
+      while (decodeQueue.length > 0 && connected) {
+        const job = decodeQueue.shift();
+        if (!job) continue;
+        if (job.kind === "full") {
+          try {
+            const bmp = await decodeJpegBitmap(job.jpeg);
+            const bw = bmp.width || bmp.naturalWidth;
+            const bh = bmp.height || bmp.naturalHeight;
+            if (fbCanvas.width !== bw || fbCanvas.height !== bh) {
+              fbCanvas.width = bw;
+              fbCanvas.height = bh;
+            }
+            fbCtx.drawImage(bmp, 0, 0);
+            if (typeof bmp.close === "function") bmp.close();
+            hasFrame = true;
+            $("viewer-overlay-msg").classList.add("hidden");
+            scheduleRenderCanvas();
+          } catch {}
+          if (!job.acked) queueEncryptedSend(packFrameAck(job.tsMs));
+          recordFrameStats(job.pktLen);
+        } else if (job.kind === "tiles") {
+          if (fbCanvas.width !== job.fullW || fbCanvas.height !== job.fullH) {
+            fbCanvas.width = Math.max(1, job.fullW);
+            fbCanvas.height = Math.max(1, job.fullH);
+          }
+          const jobs = job.tiles.map((t) =>
+            decodeJpegBitmap(t.slice)
+              .then((bmp) => ({ tx: t.tx, ty: t.ty, tw: t.tw, th: t.th, bmp }))
+              .catch(() => null)
+          );
+          const decoded = await Promise.all(jobs);
+          for (const item of decoded) {
+            if (!item) continue;
+            fbCtx.drawImage(item.bmp, item.tx, item.ty, item.tw, item.th);
+            if (typeof item.bmp.close === "function") item.bmp.close();
+          }
+          hasFrame = true;
+          $("viewer-overlay-msg").classList.add("hidden");
+          scheduleRenderCanvas();
+          if (!job.acked) queueEncryptedSend(packFrameAck(job.tsMs));
+          recordFrameStats(job.pktLen);
+        }
+      }
+    } finally {
+      decodingActive = false;
+    }
   }
 
   async function handleBinaryPacket(packet) {
@@ -759,9 +1026,18 @@
     const body = plain.subarray(1);
 
     if (msgType === MSG_HELLO) {
+      helloReceived = true;
       const info = JSON.parse(decoder.decode(body));
       const hostName = info.hostname || activeSessionMeta.id;
       setViewerStatus("ok", activeSessionMeta.alias || hostName);
+      if (!hasFrame) {
+        $("viewer-overlay-msg").textContent = `Conectado a ${activeSessionMeta.alias || hostName}. Recibiendo imagen...`;
+      }
+
+      // Aplica automáticamente el perfil rápido optimizado para pantalla de iPhone al conectar
+      const qSel = $("v-quality");
+      const preset = QUALITY_PRESETS[(qSel && qSel.value) || "mid"] || QUALITY_PRESETS.mid;
+      queueEncryptedSend(packJson(MSG_SETTINGS, preset));
 
       // Guarda / actualiza en la agenda del iPhone automáticamente
       upsertPeer({
@@ -787,29 +1063,21 @@
       const dv = new DataView(body.buffer, body.byteOffset, 8);
       const sentMs = dv.getUint32(0, false) * 0x100000000 + dv.getUint32(4, false);
       lastLatency = Math.max(0, Math.round(performance.now() - sentMs));
+      if (hasFrame && lastLatency >= 650) {
+        highLatCount++;
+        if (highLatCount >= 2 && autoSlowTier === 0) {
+          autoSlowTier = 1;
+          queueEncryptedSend(packJson(MSG_SETTINGS, QUALITY_PRESETS.slow));
+        }
+      } else {
+        highLatCount = 0;
+      }
     } else if (msgType === MSG_FRAME) {
       if (body.length < 9) return;
       const dv = new DataView(body.buffer, body.byteOffset, 9);
       const tsMs = dv.getUint32(5, false);
-      queueEncryptedSend(packFrameAck(tsMs));
-
       const jpeg = body.subarray(9);
-      try {
-        const bmp = await decodeJpegBitmap(jpeg);
-        const bw = bmp.width || bmp.naturalWidth;
-        const bh = bmp.height || bmp.naturalHeight;
-        if (fbCanvas.width !== bw || fbCanvas.height !== bh) {
-          fbCanvas.width = bw;
-          fbCanvas.height = bh;
-        }
-        fbCtx.drawImage(bmp, 0, 0);
-        if (typeof bmp.close === "function") bmp.close();
-        hasFrame = true;
-        $("viewer-overlay-msg").classList.add("hidden");
-        renderCanvas();
-      } catch {}
-
-      recordFrameStats(packet.length);
+      enqueueDecodeJob({ kind: "full", tsMs, jpeg, pktLen: packet.length });
     } else if (msgType === MSG_TILES) {
       if (body.length < 11) return;
       const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
@@ -817,15 +1085,9 @@
       const fullH = dv.getUint16(2, false);
       const tsMs = dv.getUint32(5, false);
       const count = dv.getUint16(9, false);
-      queueEncryptedSend(packFrameAck(tsMs));
-
-      if (fbCanvas.width !== fullW || fbCanvas.height !== fullH) {
-        fbCanvas.width = Math.max(1, fullW);
-        fbCanvas.height = Math.max(1, fullH);
-      }
 
       let off = 11;
-      const jobs = [];
+      const tiles = [];
       for (let i = 0; i < count; i++) {
         if (off + 12 > body.length) break;
         const tx = dv.getUint16(off, false);
@@ -835,24 +1097,10 @@
         const dlen = dv.getUint32(off + 8, false);
         off += 12;
         if (off + dlen > body.length) break;
-        const tileSlice = body.subarray(off, off + dlen);
+        tiles.push({ tx, ty, tw, th, slice: body.subarray(off, off + dlen) });
         off += dlen;
-        jobs.push(
-          decodeJpegBitmap(tileSlice)
-            .then((bmp) => ({ tx, ty, tw, th, bmp }))
-            .catch(() => null)
-        );
       }
-      const decoded = await Promise.all(jobs);
-      for (const item of decoded) {
-        if (!item) continue;
-        fbCtx.drawImage(item.bmp, item.tx, item.ty, item.tw, item.th);
-        if (typeof item.bmp.close === "function") item.bmp.close();
-      }
-      hasFrame = true;
-      $("viewer-overlay-msg").classList.add("hidden");
-      renderCanvas();
-      recordFrameStats(packet.length);
+      enqueueDecodeJob({ kind: "tiles", fullW, fullH, tsMs, tiles, pktLen: packet.length });
     } else if (msgType === MSG_FILE_STATUS) {
       const info = JSON.parse(decoder.decode(body));
       if (info.status === "ok") {
@@ -881,6 +1129,8 @@
   function cleanupSocketOnly() {
     connected = false;
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    if (startupRescueTimer) { clearTimeout(startupRescueTimer); startupRescueTimer = null; }
+    if (startupFailTimer) { clearTimeout(startupFailTimer); startupFailTimer = null; }
     if (ws) {
       try { ws.close(); } catch {}
       ws = null;
@@ -892,6 +1142,11 @@
     cleanupSocketOnly();
     exitNativeFullscreenIfActive();
     forceRotate90 = false;
+    zoomScale = 1.0;
+    panX = 0;
+    panY = 0;
+    decodeQueue = [];
+    updateZoomUi();
     setImmersive(false);
     $("viewer-view").classList.add("hidden");
     $("console-view").classList.remove("hidden");
@@ -946,7 +1201,7 @@
   }
 
   // =========================================================================
-  // Control Táctil iPhone (Trackpad + Toque directo + 2 dedos scroll/clic der.)
+  // Control Táctil iPhone (Zoom 2 dedos + Pan + Trackpad + Toque directo + Scroll)
   // =========================================================================
   let touchState = {
     active: false,
@@ -958,14 +1213,47 @@
     moved: false,
     longPressTimer: null,
     directDragging: false,
+    pinchUsed: false,
+    twoFingerMode: "", // "" | "pending" | "zoom" | "scroll"
+    pinchStartDist: 0,
+    pinchStartZoom: 1.0,
+    pinchAnchorU: 0.5,
+    pinchAnchorV: 0.5,
+    twoLastMidY: 0,
   };
+
+  function getTouchCanvasMidpoint(t0, t1) {
+    const rect = canvas.getBoundingClientRect();
+    const dprX = canvas.width / Math.max(1, rect.width);
+    const dprY = canvas.height / Math.max(1, rect.height);
+    const mx = ((t0.clientX + t1.clientX) * 0.5 - rect.left) * dprX;
+    const my = ((t0.clientY + t1.clientY) * 0.5 - rect.top) * dprY;
+    return { x: mx, y: my };
+  }
+
+  function beginTwoFingerGesture(t0, t1) {
+    clearTimeout(touchState.longPressTimer);
+    if (touchState.directDragging) {
+      sendInput({ kind: "mouse_up", button: "left", x: cursorNorm.x, y: cursorNorm.y });
+      touchState.directDragging = false;
+    }
+    const dist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+    const mid = getTouchCanvasMidpoint(t0, t1);
+    touchState.pinchStartDist = dist;
+    touchState.pinchStartZoom = zoomScale;
+    touchState.pinchAnchorU = (mid.x - drawRect.x) / Math.max(1, drawRect.w);
+    touchState.pinchAnchorV = (mid.y - drawRect.y) / Math.max(1, drawRect.h);
+    touchState.twoLastMidY = (t0.clientY + t1.clientY) * 0.5;
+    touchState.twoFingerMode = zoomScale > 1.03 ? "zoom" : "pending";
+    touchState.pinchUsed = false;
+  }
 
   canvas.addEventListener("touchstart", (e) => {
     e.preventDefault();
     if (!connected) return;
     const t = e.touches;
     touchState.active = true;
-    touchState.count = t.length;
+    touchState.count = Math.max(touchState.count, t.length);
     touchState.moved = false;
     touchState.startX = t[0].clientX;
     touchState.startY = t[0].clientY;
@@ -973,18 +1261,28 @@
     touchState.lastY = t[0].clientY;
     clearTimeout(touchState.longPressTimer);
 
-    if (!trackpadMode && t.length === 1) {
-      const norm = clientPointToNorm(t[0].clientX, t[0].clientY);
-      if (norm) {
-        cursorNorm = norm;
-        sendInput({ kind: "mouse_move", x: norm.x, y: norm.y });
-        touchState.longPressTimer = setTimeout(() => {
-          if (!touchState.moved && touchState.active) {
-            sendInput({ kind: "mouse_down", button: "right", x: cursorNorm.x, y: cursorNorm.y });
-            sendInput({ kind: "mouse_up", button: "right", x: cursorNorm.x, y: cursorNorm.y });
-            touchState.moved = true;
-          }
-        }, 450);
+    if (t.length === 2) {
+      beginTwoFingerGesture(t[0], t[1]);
+      return;
+    }
+
+    if (t.length === 1) {
+      touchState.count = 1;
+      touchState.pinchUsed = false;
+      touchState.twoFingerMode = "";
+      if (!trackpadMode) {
+        const norm = clientPointToNorm(t[0].clientX, t[0].clientY);
+        if (norm) {
+          cursorNorm = norm;
+          sendInput({ kind: "mouse_move", x: norm.x, y: norm.y });
+          touchState.longPressTimer = setTimeout(() => {
+            if (!touchState.moved && touchState.active && !touchState.pinchUsed) {
+              sendInput({ kind: "mouse_down", button: "right", x: cursorNorm.x, y: cursorNorm.y });
+              sendInput({ kind: "mouse_up", button: "right", x: cursorNorm.x, y: cursorNorm.y });
+              touchState.moved = true;
+            }
+          }, 450);
+        }
       }
     }
   }, { passive: false });
@@ -993,6 +1291,67 @@
     e.preventDefault();
     if (!connected || !touchState.active) return;
     const t = e.touches;
+
+    if (t.length === 2) {
+      if (!touchState.twoFingerMode) {
+        beginTwoFingerGesture(t[0], t[1]);
+      }
+      const dist = Math.max(1, Math.hypot(t[1].clientX - t[0].clientX, t[1].clientY - t[0].clientY));
+      const mid = getTouchCanvasMidpoint(t[0], t[1]);
+      const midYClient = (t[0].clientY + t[1].clientY) * 0.5;
+      const distDelta = Math.abs(dist - touchState.pinchStartDist);
+      const dyMid = midYClient - touchState.twoLastMidY;
+
+      if (touchState.twoFingerMode === "pending") {
+        if (distDelta >= 10 || zoomScale > 1.03) {
+          touchState.twoFingerMode = "zoom";
+        } else if (Math.abs(dyMid) >= 12) {
+          touchState.twoFingerMode = "scroll";
+        }
+      }
+
+      if (touchState.twoFingerMode === "zoom") {
+        touchState.moved = true;
+        touchState.pinchUsed = true;
+        const ratio = dist / Math.max(1, touchState.pinchStartDist);
+        let nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, touchState.pinchStartZoom * ratio));
+        if (nextZoom <= 1.03) {
+          nextZoom = 1.0;
+          zoomScale = 1.0;
+          panX = 0;
+          panY = 0;
+        } else {
+          zoomScale = nextZoom;
+          const newW = baseRect.w * zoomScale;
+          const newH = baseRect.h * zoomScale;
+          // Ancla exactamente el punto bajo los dos dedos al nuevo punto medio (zoom + pan simultáneo)
+          const targetX = mid.x - touchState.pinchAnchorU * newW;
+          const targetY = mid.y - touchState.pinchAnchorV * newH;
+          panX = targetX - baseRect.x;
+          panY = targetY - baseRect.y;
+        }
+        updateZoomUi();
+        scheduleRenderCanvas();
+      } else if (touchState.twoFingerMode === "scroll") {
+        touchState.moved = true;
+        touchState.pinchUsed = true;
+        if (Math.abs(dyMid) > 2) {
+          sendInput({ kind: "mouse_wheel", delta: Math.round(dyMid * 5), horizontal: false, x: cursorNorm.x, y: cursorNorm.y });
+        }
+      }
+      touchState.twoLastMidY = midYClient;
+      touchState.lastX = t[0].clientX;
+      touchState.lastY = t[0].clientY;
+      return;
+    }
+
+    // Tras un gesto con 2 dedos, ignora el dedo residual hasta que se suelten ambos
+    if (touchState.pinchUsed) {
+      touchState.lastX = t[0].clientX;
+      touchState.lastY = t[0].clientY;
+      return;
+    }
+
     const dx = t[0].clientX - touchState.lastX;
     const dy = t[0].clientY - touchState.lastY;
     if (Math.hypot(t[0].clientX - touchState.startX, t[0].clientY - touchState.startY) > 7) {
@@ -1000,25 +1359,21 @@
       clearTimeout(touchState.longPressTimer);
     }
 
-    if (t.length === 2) {
-      // Desplazamiento vertical con 2 dedos
-      if (Math.abs(dy) > 2) {
-        sendInput({ kind: "mouse_wheel", delta: Math.round(dy * 5), horizontal: false, x: cursorNorm.x, y: cursorNorm.y });
-      }
-    } else if (t.length === 1) {
+    if (t.length === 1) {
       if (trackpadMode) {
         const rect = canvas.getBoundingClientRect();
-        const sens = 1.45;
+        // Al hacer zoom reduce ligeramente la sensibilidad para apuntar con máxima precisión
+        const sens = 1.45 / Math.sqrt(Math.max(1, zoomScale));
         if (forceRotate90) {
-          // Con pantalla rotada 90° horarios: deslizar abajo -> derecha remota, deslizar izquierda -> abajo remoto
           cursorNorm.x = Math.max(0, Math.min(1, cursorNorm.x + (dy * sens) / Math.max(1, rect.height)));
           cursorNorm.y = Math.max(0, Math.min(1, cursorNorm.y - (dx * sens) / Math.max(1, rect.width)));
         } else {
           cursorNorm.x = Math.max(0, Math.min(1, cursorNorm.x + (dx * sens) / Math.max(1, rect.width)));
           cursorNorm.y = Math.max(0, Math.min(1, cursorNorm.y + (dy * sens) / Math.max(1, rect.height)));
         }
+        ensureCursorVisibleWhenZoomed();
         sendInput({ kind: "mouse_move", x: cursorNorm.x, y: cursorNorm.y });
-        renderCanvas();
+        scheduleRenderCanvas();
       } else {
         const norm = clientPointToNorm(t[0].clientX, t[0].clientY);
         if (norm) {
@@ -1041,16 +1396,36 @@
     clearTimeout(touchState.longPressTimer);
     if (!connected || !touchState.active) return;
 
+    if (e.touches.length === 0) {
+      if (touchState.directDragging) {
+        sendInput({ kind: "mouse_up", button: "left", x: cursorNorm.x, y: cursorNorm.y });
+        touchState.directDragging = false;
+      } else if (!touchState.moved && !touchState.pinchUsed) {
+        const btn = touchState.count >= 2 ? "right" : "left";
+        sendInput({ kind: "mouse_down", button: btn, x: cursorNorm.x, y: cursorNorm.y });
+        sendInput({ kind: "mouse_up", button: btn, x: cursorNorm.x, y: cursorNorm.y });
+      }
+      touchState.active = false;
+      touchState.count = 0;
+      touchState.pinchUsed = false;
+      touchState.twoFingerMode = "";
+    } else if (e.touches.length === 1) {
+      touchState.lastX = e.touches[0].clientX;
+      touchState.lastY = e.touches[0].clientY;
+    }
+  }, { passive: false });
+
+  canvas.addEventListener("touchcancel", () => {
+    clearTimeout(touchState.longPressTimer);
     if (touchState.directDragging) {
       sendInput({ kind: "mouse_up", button: "left", x: cursorNorm.x, y: cursorNorm.y });
       touchState.directDragging = false;
-    } else if (!touchState.moved) {
-      const btn = touchState.count >= 2 ? "right" : "left";
-      sendInput({ kind: "mouse_down", button: btn, x: cursorNorm.x, y: cursorNorm.y });
-      sendInput({ kind: "mouse_up", button: btn, x: cursorNorm.x, y: cursorNorm.y });
     }
-    if (e.touches.length === 0) touchState.active = false;
-  }, { passive: false });
+    touchState.active = false;
+    touchState.count = 0;
+    touchState.pinchUsed = false;
+    touchState.twoFingerMode = "";
+  });
 
   // Soporte ratón si se abre también desde navegador de escritorio/iPad con ratón
   canvas.addEventListener("mousedown", (e) => {
@@ -1110,22 +1485,181 @@
   });
 
   // =========================================================================
-  // Render de la Lista de PCs + Modal Editar / Renombrar
+  // Render de la Lista de PCs agrupados + Modal Editar / Renombrar / Grupo
   // =========================================================================
   let editingPeerId = null;
 
+  function listUniqueGroups(allPeers) {
+    const set = new Set();
+    allPeers.forEach((p) => {
+      const g = String(p.group || "").trim();
+      if (g) set.add(g);
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "es", { sensitivity: "base" }));
+  }
+
+  function refreshGroupFilterSelect(groups) {
+    const sel = $("sel-group-filter");
+    if (!sel) return;
+    const prev = sel.value || "__all__";
+    sel.innerHTML = "";
+    const addOpt = (val, text) => {
+      const o = document.createElement("option");
+      o.value = val;
+      o.textContent = text;
+      sel.appendChild(o);
+    };
+    addOpt("__all__", "Todos los grupos");
+    groups.forEach((g) => addOpt(g, `📁 ${g}`));
+    if (groups.length) addOpt("__ungrouped__", "📂 Sin grupo");
+    const valid = Array.from(sel.options).some((o) => o.value === prev);
+    sel.value = valid ? prev : "__all__";
+  }
+
+  function buildPeerCard(p, nowSec) {
+    const div = document.createElement("div");
+    div.className = "peer-item";
+    const favStar = p.favorite ? "★ " : "";
+    const pwdBadge = p.password ? "🔒 Clave" : "Pedir clave";
+    const st = peerPresence[p.id] || "unknown";
+    const isOnline = st === "online" || st === "busy";
+    const ledClass = isOnline ? "led led-online" : (st === "offline" ? "led led-offline" : "led");
+    const pillClass = isOnline ? "status-pill online" : (st === "offline" ? "status-pill offline" : "status-pill unknown");
+    const uptimeTxt = (isOnline && peerOnlineSince[p.id] != null)
+      ? ` • ⏱ ${formatDuration(nowSec - peerOnlineSince[p.id])}`
+      : "";
+    const pillText = st === "online"
+      ? `En línea${uptimeTxt}`
+      : (st === "busy" ? `En sesión${uptimeTxt}` : (st === "offline" ? "Desconectado" : "..."));
+    div.innerHTML = `
+      <div class="peer-top">
+        <div style="min-width:0;">
+          <div class="peer-name">
+            <span class="${ledClass}"></span>
+            <span style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(favStar + (p.alias || p.id))}</span>
+            <span class="${pillClass}">${escapeHtml(pillText)}</span>
+          </div>
+          <div class="peer-meta">ID: ${escapeHtml(p.id)} • ${pwdBadge}${p.lastConnected ? " • " + escapeHtml(p.lastConnected) : ""}</div>
+        </div>
+        <button class="btn btn-accent btn-sm shrink" data-act="connect">Conectar</button>
+      </div>
+      <div class="peer-actions">
+        <button class="btn btn-sm" data-act="group">📁 ${escapeHtml((p.group || "").trim() || "Agrupar")}</button>
+        <button class="btn btn-sm" data-act="rename">🏷 Nombre</button>
+        <button class="btn btn-sm" data-act="fav">${p.favorite ? "★ Fav" : "☆ Fav"}</button>
+        <button class="btn btn-sm" data-act="edit">✏️ Editar</button>
+        <button class="btn btn-danger btn-sm" data-act="delete">🗑</button>
+      </div>
+    `;
+
+    div.querySelector('[data-act="connect"]').onclick = () => {
+      let pwd = p.password;
+      if (!pwd) {
+        pwd = prompt(`Contraseña para ${p.alias || p.id}:`, DEFAULT_PASSWORD) || "";
+        if (!pwd) return;
+      }
+      openSession({
+        relayUrl: p.relayUrl || $("inp-relay").value.trim(),
+        sessionId: p.id,
+        pin: pwd,
+        alias: p.alias,
+        remember: true,
+      });
+    };
+
+    div.querySelector('[data-act="group"]').onclick = () => {
+      const next = prompt(
+        `Grupo para '${p.alias || p.id}' (deja vacío para dejarlo sin grupo):`,
+        (p.group || "").trim()
+      );
+      if (next !== null) {
+        const peers = loadPeers();
+        const item = peers.find((x) => x.id === p.id);
+        if (item) {
+          item.group = next.trim();
+          item.updated_at = Date.now();
+          savePeers(peers);
+          renderPeerList();
+          triggerCloudSync();
+        }
+      }
+    };
+
+    div.querySelector('[data-act="rename"]').onclick = () => {
+      const next = prompt(`Nuevo nombre para ${p.id}:`, p.alias || p.id);
+      if (next && next.trim()) {
+        const peers = loadPeers();
+        const item = peers.find((x) => x.id === p.id);
+        if (item) {
+          item.alias = next.trim();
+          item.updated_at = Date.now();
+          savePeers(peers);
+          renderPeerList();
+          triggerCloudSync();
+        }
+      }
+    };
+
+    div.querySelector('[data-act="fav"]').onclick = () => {
+      const peers = loadPeers();
+      const item = peers.find((x) => x.id === p.id);
+      if (item) {
+        item.favorite = !item.favorite;
+        item.updated_at = Date.now();
+        savePeers(peers);
+        renderPeerList();
+        triggerCloudSync();
+      }
+    };
+
+    div.querySelector('[data-act="edit"]').onclick = () => openEditModal(p);
+
+    div.querySelector('[data-act="delete"]').onclick = () => {
+      if (confirm(`¿Eliminar '${p.alias || p.id}' de tu lista?`)) {
+        const deleted = loadDeleted();
+        deleted[p.key || makePeerKey(p.mode || "relay", p.id)] = Date.now();
+        saveDeleted(deleted);
+        savePeers(loadPeers().filter((x) => x.id !== p.id));
+        renderPeerList();
+        triggerCloudSync();
+      }
+    };
+
+    return div;
+  }
+
   function renderPeerList() {
+    const allPeers = loadPeers();
+    const allGroups = listUniqueGroups(allPeers);
+    refreshGroupFilterSelect(allGroups);
+
+    const selGroup = $("sel-group-filter") ? $("sel-group-filter").value : "__all__";
     const q = ($("inp-search").value || "").trim().toLowerCase();
-    let list = loadPeers();
-    const total = list.length;
+    const total = allPeers.length;
+    let list = allPeers.slice();
+
+    if (selGroup === "__ungrouped__") {
+      list = list.filter((p) => !String(p.group || "").trim());
+    } else if (selGroup && selGroup !== "__all__") {
+      const targetG = selGroup.toLowerCase();
+      list = list.filter((p) => String(p.group || "").trim().toLowerCase() === targetG);
+    }
+
     if (q) {
       list = list.filter((p) =>
         (p.alias || "").toLowerCase().includes(q) ||
         (p.hostname || "").toLowerCase().includes(q) ||
-        (p.id || "").toLowerCase().includes(q)
+        (p.id || "").toLowerCase().includes(q) ||
+        (p.group || "").toLowerCase().includes(q)
       );
     }
-    list.sort((a, b) => (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0));
+
+    list.sort((a, b) => {
+      const favDiff = (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0);
+      if (favDiff !== 0) return favDiff;
+      return String(b.lastConnected || "").localeCompare(String(a.lastConnected || "")) ||
+        String(a.alias || a.id).localeCompare(String(b.alias || b.id), "es", { sensitivity: "base" });
+    });
 
     const onlineCount = list.filter((p) => {
       const s = peerPresence[p.id];
@@ -1136,97 +1670,78 @@
     container.innerHTML = "";
 
     if (!list.length) {
-      container.innerHTML = `<div class="empty-state">Aún no hay equipos guardados. Conéctate a un PC arriba y aparecerá aquí automáticamente.</div>`;
+      container.innerHTML = `<div class="empty-state">No hay equipos que coincidan. Conéctate arriba o pulsa Sincronizar.</div>`;
       return;
     }
 
-    list.forEach((p) => {
-      const div = document.createElement("div");
-      div.className = "peer-item";
-      const favStar = p.favorite ? "★ " : "";
-      const pwdBadge = p.password ? "🔒 Clave guardada" : "Pedir clave";
-      const st = peerPresence[p.id] || "unknown";
-      const isOnline = st === "online" || st === "busy";
-      const ledClass = isOnline ? "led led-online" : (st === "offline" ? "led led-offline" : "led");
-      const pillClass = isOnline ? "status-pill online" : (st === "offline" ? "status-pill offline" : "status-pill unknown");
-      const pillText = st === "online" ? "En línea" : (st === "busy" ? "En sesión" : (st === "offline" ? "Desconectado" : "..."));
-      div.innerHTML = `
-        <div class="peer-top">
-          <div>
-            <div class="peer-name">
-              <span class="${ledClass}"></span>
-              <span>${escapeHtml(favStar + (p.alias || p.id))}</span>
-              <span class="${pillClass}">${pillText}</span>
-            </div>
-            <div class="peer-meta">ID: ${escapeHtml(p.id)} • ${pwdBadge} • ${escapeHtml(p.lastConnected || "")}</div>
-          </div>
-          <button class="btn btn-accent btn-sm" data-act="connect">Conectar</button>
-        </div>
-        <div class="peer-actions">
-          <button class="btn btn-sm" data-act="rename">🏷 Renombrar</button>
-          <button class="btn btn-sm" data-act="fav">${p.favorite ? "★ Quitar fav" : "☆ Favorito"}</button>
-          <button class="btn btn-sm" data-act="edit">✏️ Editar</button>
-          <button class="btn btn-danger btn-sm" data-act="delete">🗑</button>
-        </div>
-      `;
+    const nowSec = Date.now() / 1000;
 
-      div.querySelector('[data-act="connect"]').onclick = () => {
-        let pwd = p.password;
-        if (!pwd) {
-          pwd = prompt(`Contraseña para ${p.alias || p.id}:`, DEFAULT_PASSWORD) || "";
-          if (!pwd) return;
+    // Si existen grupos y está seleccionado "Todos los grupos", muestra carpetas plegables igual que en Windows
+    if (allGroups.length > 0 && selGroup === "__all__") {
+      const grouped = new Map();
+      const ungrouped = [];
+      list.forEach((p) => {
+        const g = String(p.group || "").trim();
+        if (g) {
+          if (!grouped.has(g)) grouped.set(g, []);
+          grouped.get(g).push(p);
+        } else {
+          ungrouped.push(p);
         }
-        openSession({
-          relayUrl: p.relayUrl || $("inp-relay").value.trim(),
-          sessionId: p.id,
-          pin: pwd,
-          alias: p.alias,
-          remember: true,
-        });
+      });
+
+      const collapsedMap = loadCollapsedGroups();
+      const orderedNames = Array.from(grouped.keys()).sort((a, b) => a.localeCompare(b, "es", { sensitivity: "base" }));
+
+      const appendGroupSection = (groupKey, icon, title, items) => {
+        const sec = document.createElement("div");
+        sec.className = "group-section";
+
+        const gOnline = items.filter((p) => {
+          const s = peerPresence[p.id];
+          return s === "online" || s === "busy";
+        }).length;
+
+        // Si el usuario está buscando texto, despliega automáticamente las coincidencias
+        const isCollapsed = q ? false : !!collapsedMap[groupKey];
+
+        const hdr = document.createElement("button");
+        hdr.type = "button";
+        hdr.className = "group-header";
+        hdr.innerHTML = `
+          <span class="group-header-left">
+            <span class="group-arrow">${isCollapsed ? "▸" : "▾"}</span>
+            <span class="group-title">${icon} ${escapeHtml(title)}</span>
+          </span>
+          <span class="group-count${gOnline === 0 ? " none-online" : ""}">🟢 ${gOnline}/${items.length}</span>
+        `;
+
+        const body = document.createElement("div");
+        body.className = "group-body" + (isCollapsed ? " collapsed" : "");
+        items.forEach((p) => body.appendChild(buildPeerCard(p, nowSec)));
+
+        hdr.onclick = () => {
+          const nowCollapsed = body.classList.toggle("collapsed");
+          hdr.querySelector(".group-arrow").textContent = nowCollapsed ? "▸" : "▾";
+          const cur = loadCollapsedGroups();
+          if (nowCollapsed) cur[groupKey] = true;
+          else delete cur[groupKey];
+          saveCollapsedGroups(cur);
+        };
+
+        sec.appendChild(hdr);
+        sec.appendChild(body);
+        container.appendChild(sec);
       };
 
-      div.querySelector('[data-act="rename"]').onclick = () => {
-        const next = prompt(`Nuevo nombre para ${p.id}:`, p.alias || p.id);
-        if (next && next.trim()) {
-          const peers = loadPeers();
-          const item = peers.find((x) => x.id === p.id);
-          if (item) {
-            item.alias = next.trim();
-            item.updated_at = Date.now();
-            savePeers(peers);
-            renderPeerList();
-            triggerCloudSync();
-          }
-        }
-      };
+      orderedNames.forEach((gname) => appendGroupSection(gname, "📁", gname, grouped.get(gname)));
+      if (ungrouped.length) {
+        appendGroupSection("__ungrouped__", "📂", "Sin grupo", ungrouped);
+      }
+      return;
+    }
 
-      div.querySelector('[data-act="fav"]').onclick = () => {
-        const peers = loadPeers();
-        const item = peers.find((x) => x.id === p.id);
-        if (item) {
-          item.favorite = !item.favorite;
-          item.updated_at = Date.now();
-          savePeers(peers);
-          renderPeerList();
-          triggerCloudSync();
-        }
-      };
-
-      div.querySelector('[data-act="edit"]').onclick = () => openEditModal(p);
-
-      div.querySelector('[data-act="delete"]').onclick = () => {
-        if (confirm(`¿Eliminar '${p.alias || p.id}' de tu lista?`)) {
-          const deleted = loadDeleted();
-          deleted[p.key || makePeerKey(p.mode || "relay", p.id)] = Date.now();
-          saveDeleted(deleted);
-          savePeers(loadPeers().filter((x) => x.id !== p.id));
-          renderPeerList();
-          triggerCloudSync();
-        }
-      };
-
-      container.appendChild(div);
-    });
+    list.forEach((p) => container.appendChild(buildPeerCard(p, nowSec)));
   }
 
   function escapeHtml(str) {
@@ -1237,6 +1752,18 @@
     editingPeerId = peer.id;
     $("modal-title").textContent = `Editar equipo — ${peer.id}`;
     $("m-alias").value = peer.alias || "";
+    if ($("m-group")) {
+      $("m-group").value = peer.group || "";
+      const dl = $("m-group-list");
+      if (dl) {
+        dl.innerHTML = "";
+        listUniqueGroups(loadPeers()).forEach((g) => {
+          const opt = document.createElement("option");
+          opt.value = g;
+          dl.appendChild(opt);
+        });
+      }
+    }
     $("m-relay").value = peer.relayUrl || defaultRelayUrl();
     $("m-pwd").value = "";
     $("modal-backdrop").classList.remove("hidden");
@@ -1266,7 +1793,10 @@
   };
 
   $("inp-search").addEventListener("input", renderPeerList);
+  if ($("sel-group-filter")) $("sel-group-filter").addEventListener("change", renderPeerList);
   $("btn-disconnect").onclick = closeViewer;
+  if ($("btn-zoom-reset")) $("btn-zoom-reset").onclick = resetZoom;
+  if ($("floating-zoom-btn")) $("floating-zoom-btn").onclick = resetZoom;
 
   $("btn-fit").onclick = () => {
     fillHorizontalFull = !fillHorizontalFull;
@@ -1389,6 +1919,7 @@
     const item = peers.find((x) => x.id === editingPeerId);
     if (item) {
       item.alias = $("m-alias").value.trim() || item.id;
+      if ($("m-group")) item.group = $("m-group").value.trim();
       item.relayUrl = $("m-relay").value.trim() || defaultRelayUrl();
       const newPwd = $("m-pwd").value.trim();
       if (newPwd) item.password = newPwd;
