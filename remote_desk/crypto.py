@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import struct
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,6 +18,8 @@ PBKDF2_ITERATIONS = 100_000
 SALT_SIZE = 16
 NONCE_SIZE = 12
 VAULT_SALT = b"asistencia-ao-vault-salt-v1"
+USER_VAULT_SALT = b"asistencia-ao-user-access-v1"
+UNINSTALL_VAULT_SALT = b"asistencia-ao-uninstall-auth-v1"
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,92 @@ def derive_vault_keys(passphrase: str) -> VaultKeys:
     ).decode("ascii")
     enc_key = hmac.new(master, b"vault-enc-v1", hashlib.sha256).digest()
     return VaultKeys(vault_id=vault_id, auth_token=auth_token, enc_key=enc_key)
+
+
+def derive_user_vault_keys(access_code: str) -> VaultKeys:
+    """Deriva claves independientes de bóveda para una Consola de Usuario a partir de su código de acceso."""
+    clean = access_code.strip().upper()
+    if not clean:
+        raise ValueError("El código de acceso del usuario no puede estar vacío.")
+    master = hashlib.pbkdf2_hmac(
+        "sha256",
+        clean.encode("utf-8"),
+        USER_VAULT_SALT,
+        PBKDF2_ITERATIONS,
+        dklen=32,
+    )
+    vault_id = hmac.new(master, b"user-vault-id-v1", hashlib.sha256).hexdigest()[:32]
+    auth_token = base64.b64encode(
+        hmac.new(master, b"user-vault-auth-v1", hashlib.sha256).digest()
+    ).decode("ascii")
+    enc_key = hmac.new(master, b"user-vault-enc-v1", hashlib.sha256).digest()
+    return VaultKeys(vault_id=vault_id, auth_token=auth_token, enc_key=enc_key)
+
+
+def derive_uninstall_vault_keys(session_id: str, master_secret: str) -> VaultKeys:
+    """Deriva claves de bóveda exclusivas para autorizar la desinstalación de un equipo remoto."""
+    clean_sid = "".join(ch for ch in session_id.strip() if ch.isalnum()).upper()
+    if not clean_sid or not master_secret:
+        raise ValueError("ID de sesión o clave maestra inválidos.")
+    seed = f"{clean_sid}|{master_secret}".encode("utf-8")
+    master = hashlib.pbkdf2_hmac(
+        "sha256",
+        seed,
+        UNINSTALL_VAULT_SALT,
+        PBKDF2_ITERATIONS,
+        dklen=32,
+    )
+    vault_id = hmac.new(master, b"uninstall-vault-id-v1", hashlib.sha256).hexdigest()[:32]
+    auth_token = base64.b64encode(
+        hmac.new(master, b"uninstall-vault-auth-v1", hashlib.sha256).digest()
+    ).decode("ascii")
+    enc_key = hmac.new(master, b"uninstall-vault-enc-v1", hashlib.sha256).digest()
+    return VaultKeys(vault_id=vault_id, auth_token=auth_token, enc_key=enc_key)
+
+
+def _compute_uninstall_code_for_bucket(clean_sid: str, master_secret: str, bucket: int) -> str:
+    msg = f"uninstall-code-v1|{clean_sid}|{bucket}".encode("utf-8")
+    digest = hmac.new(master_secret.encode("utf-8"), msg, hashlib.sha256).digest()
+    num = int.from_bytes(digest[:4], "big") % 100_000_000
+    raw = f"{num:08d}"
+    return f"{raw[:4]}-{raw[4:]}"
+
+
+def generate_uninstall_code(
+    session_id: str,
+    master_secret: str,
+    *,
+    now: float | None = None,
+) -> str:
+    """Genera un código de desinstalación de 8 dígitos vinculado al ID del equipo (válido 1-2 horas)."""
+    clean_sid = "".join(ch for ch in session_id.strip() if ch.isalnum()).upper()
+    if not clean_sid or not master_secret:
+        raise ValueError("ID de sesión o clave maestra inválidos.")
+    ts = time.time() if now is None else now
+    bucket = int(ts // 3600)
+    return _compute_uninstall_code_for_bucket(clean_sid, master_secret, bucket)
+
+
+def verify_uninstall_code(
+    session_id: str,
+    provided_code: str,
+    master_secret: str,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Verifica el código de desinstalación de respaldo (admite la hora actual y la anterior)."""
+    clean_sid = "".join(ch for ch in session_id.strip() if ch.isalnum()).upper()
+    clean_digits = "".join(ch for ch in provided_code.strip() if ch.isdigit())
+    if not clean_sid or len(clean_digits) != 8 or not master_secret:
+        return False
+    formatted = f"{clean_digits[:4]}-{clean_digits[4:]}"
+    ts = time.time() if now is None else now
+    bucket = int(ts // 3600)
+    for b in (bucket, bucket - 1, bucket + 1):
+        expected = _compute_uninstall_code_for_bucket(clean_sid, master_secret, b)
+        if hmac.compare_digest(expected, formatted):
+            return True
+    return False
 
 
 def encrypt_vault_payload(enc_key: bytes, payload: dict[str, Any]) -> tuple[str, str]:

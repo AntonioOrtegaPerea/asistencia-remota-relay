@@ -61,6 +61,7 @@ class RelaySession:
     salt_b64: str
     auth_key_b64: str
     client_ws: ServerConnection | None = None
+    connected_at: float = field(default_factory=time.time)
     failed_attempts: int = 0
     locked_until: float = 0.0
     pending_nonces: dict[ServerConnection, bytes] = field(default_factory=dict)
@@ -115,8 +116,8 @@ class RelayServer:
             self.port,
             max_size=MAX_MESSAGE_BYTES,
             compression=None,
-            ping_interval=20,
-            ping_timeout=20,
+            ping_interval=15,
+            ping_timeout=15,
             process_request=self._process_http_request,
         )
         # Actualiza el puerto real si se usó port=0 en pruebas
@@ -263,9 +264,11 @@ class RelayServer:
     async def _on_check_presence(self, ws: ServerConnection, msg: dict[str, Any]) -> None:
         raw_ids = msg.get("session_ids")
         if not isinstance(raw_ids, list):
-            await self._send_json(ws, {"type": "presence_status", "statuses": {}})
+            await self._send_json(ws, {"type": "presence_status", "statuses": {}, "uptime_seconds": {}})
             return
+        now = time.time()
         statuses: dict[str, str] = {}
+        uptime_seconds: dict[str, int] = {}
         for item in raw_ids[:200]:
             sid = normalize_session_id(str(item))
             if not sid:
@@ -275,9 +278,18 @@ class RelayServer:
                 statuses[sid] = "offline"
             elif session.client_ws is not None:
                 statuses[sid] = "busy"
+                uptime_seconds[sid] = max(0, int(now - session.connected_at))
             else:
                 statuses[sid] = "online"
-        await self._send_json(ws, {"type": "presence_status", "statuses": statuses})
+                uptime_seconds[sid] = max(0, int(now - session.connected_at))
+        await self._send_json(
+            ws,
+            {
+                "type": "presence_status",
+                "statuses": statuses,
+                "uptime_seconds": uptime_seconds,
+            },
+        )
 
     async def _on_vault_pull(self, ws: ServerConnection, msg: dict[str, Any]) -> None:
         vault_id = str(msg.get("vault_id", "")).strip()
@@ -343,14 +355,31 @@ class RelayServer:
 
         existing = self._sessions.get(session_id)
         if existing is not None and existing.host_ws is not ws:
-            await self._send_json(
-                ws,
-                {"type": "error", "message": "Este ID de sesión ya está en uso."},
-            )
-            return
-
-        # Si el mismo host actualiza PIN o vuelve a registrarse
-        if existing is not None and existing.client_ws is not None:
+            # Si el mismo PC legítimo (misma auth_key) reconecta tras corte de red o suspensión,
+            # reemplaza el socket zombi anterior en lugar de bloquear la reconexión.
+            same_owner = hmac.compare_digest(existing.auth_key_b64, auth_key_b64)
+            old_closed = getattr(existing.host_ws, "close_code", None) is not None
+            if not same_owner and not old_closed:
+                await self._send_json(
+                    ws,
+                    {"type": "error", "message": "Este ID de sesión ya está en uso."},
+                )
+                return
+            logger.info("Reemplazando sesión anterior/zombi para host %s", session_id)
+            old_host = existing.host_ws
+            self._ws_to_role.pop(old_host, None)
+            if existing.client_ws is not None:
+                await self._send_json(
+                    existing.client_ws,
+                    {"type": "peer_disconnected", "reason": "El equipo remoto se ha reconectado."},
+                )
+                self._ws_to_role.pop(existing.client_ws, None)
+            try:
+                await old_host.close()
+            except Exception:
+                pass
+        elif existing is not None and existing.client_ws is not None:
+            # Si el mismo host actualiza PIN o vuelve a registrarse en la misma conexión
             await self._send_json(existing.client_ws, {"type": "peer_disconnected", "reason": "Host reiniciado"})
             self._ws_to_role.pop(existing.client_ws, None)
 
@@ -446,12 +475,25 @@ class RelayServer:
             return
 
         session.failed_attempts = 0
+        # Verifica primero que el Host siga vivo enviándole 'paired' antes de confirmar al Cliente
+        try:
+            await session.host_ws.send(
+                json.dumps({"type": "paired", "role": "host", "session_id": session_id}, separators=(",", ":"))
+            )
+        except Exception:
+            logger.info("Host %s no respondió al emparejar (socket zombi limpiado)", session_id)
+            await self._cleanup_connection(session.host_ws)
+            await self._send_json(
+                ws,
+                {"type": "error", "message": "El equipo remoto se desconectó. Espera unos segundos y reintenta."},
+            )
+            return
+
         session.client_ws = ws
         self._ws_to_role[ws] = (session_id, "client")
         logger.info("Cliente emparejado con sesión %s", session_id)
 
         await self._send_json(ws, {"type": "paired", "role": "client", "session_id": session_id})
-        await self._send_json(session.host_ws, {"type": "paired", "role": "host", "session_id": session_id})
 
     async def _on_host_kick_client(self, ws: ServerConnection) -> None:
         mapping = self._ws_to_role.get(ws)
