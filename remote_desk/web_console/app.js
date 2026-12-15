@@ -58,12 +58,23 @@
     try {
       const raw = JSON.parse(localStorage.getItem(PEERS_KEY) || "[]");
       if (!Array.isArray(raw)) return [];
-      return raw.map((p) => ({
-        ...p,
-        mode: p.mode === "direct" ? "direct" : "relay",
-        key: p.key || `${p.mode === "direct" ? "direct" : "relay"}:${normalizeSessionId(p.id || p.target || "")}`,
-        updated_at: Number(p.updated_at || 0) || Date.now(),
-      }));
+      return raw.map((p) => {
+        const mode = p.mode === "direct" ? "direct" : "relay";
+        const cleanId = mode === "relay" ? normalizeSessionId(p.id || p.target || "") : String(p.id || p.target || "").trim();
+        const grp = String(p.group || "").trim();
+        const upd = Number(p.updated_at || 0);
+        let grpUpd = Number(p.group_updated_at || 0);
+        if (grp && grpUpd <= 0) grpUpd = upd || 1;
+        return {
+          ...p,
+          mode,
+          id: cleanId,
+          key: makePeerKey(mode, cleanId),
+          group: grp,
+          group_updated_at: grpUpd,
+          updated_at: upd,
+        };
+      });
     } catch {
       return [];
     }
@@ -114,6 +125,7 @@
         password: remember ? password : "",
         favorite: false,
         group: "",
+        group_updated_at: 0,
         notes: "",
         lastConnected: now,
         updated_at: nowMs,
@@ -127,7 +139,7 @@
       if (relayUrl) rec.relayUrl = relayUrl;
       if (remember && password) rec.password = password;
       rec.lastConnected = now;
-      rec.updated_at = nowMs;
+      rec.updated_at = Math.max(Number(rec.updated_at || 0), nowMs);
     }
     savePeers(list);
     renderPeerList();
@@ -245,27 +257,33 @@
   }
 
   function exportSyncPayload() {
-    const peers = loadPeers().map((p) => ({
-      key: p.key || makePeerKey(p.mode || "relay", p.id),
-      mode: p.mode === "direct" ? "direct" : "relay",
-      target: p.id,
-      alias: p.alias || "",
-      hostname: p.hostname || "",
-      relay_url: p.relayUrl || defaultRelayUrl(),
-      password: p.password || "",
-      favorite: !!p.favorite,
-      group: String(p.group || ""),
-      notes: p.notes || "",
-      last_connected: p.lastConnected || "",
-      connect_count: Number(p.connectCount || 1),
-      updated_at: Number(p.updated_at || Date.now()),
-    }));
-    return { version: 1, peers, deleted: loadDeleted() };
+    const peers = loadPeers().map((p) => {
+      const grp = String(p.group || "").trim();
+      const upd = Number(p.updated_at || 0) || Date.now();
+      const grpUpd = Number(p.group_updated_at || 0) || (grp ? upd : 0);
+      return {
+        key: makePeerKey(p.mode || "relay", p.id),
+        mode: p.mode === "direct" ? "direct" : "relay",
+        target: p.id,
+        alias: p.alias || "",
+        hostname: p.hostname || "",
+        relay_url: p.relayUrl || defaultRelayUrl(),
+        password: p.password || "",
+        favorite: !!p.favorite,
+        group: grp,
+        group_updated_at: grpUpd,
+        notes: p.notes || "",
+        last_connected: p.lastConnected || "",
+        connect_count: Number(p.connectCount || 1),
+        updated_at: upd,
+      };
+    });
+    return { version: 2, peers, deleted: loadDeleted() };
   }
 
   function mergeSyncPayload(remote) {
     const localList = loadPeers();
-    const localMap = new Map(localList.map((p) => [p.key || makePeerKey(p.mode || "relay", p.id), p]));
+    const localMap = new Map(localList.map((p) => [makePeerKey(p.mode || "relay", p.id), p]));
     const localDeleted = loadDeleted();
     const remoteDeleted = (remote && typeof remote.deleted === "object" && remote.deleted) ? remote.deleted : {};
     const remoteMap = new Map();
@@ -276,7 +294,11 @@
       const target = String(item.target || item.id || "").trim();
       if (!target) continue;
       const cleanTarget = mode === "relay" ? normalizeSessionId(target) : target;
-      const key = item.key || makePeerKey(mode, cleanTarget);
+      const key = makePeerKey(mode, cleanTarget);
+      const rGrp = String(item.group || "").trim();
+      const rUpd = Number(item.updated_at || 0);
+      let rGrpUpd = Number(item.group_updated_at || 0);
+      if (rGrp && rGrpUpd <= 0) rGrpUpd = rUpd || 1;
       remoteMap.set(key, {
         key,
         mode,
@@ -286,11 +308,13 @@
         relayUrl: String(item.relay_url || defaultRelayUrl()),
         password: String(item.password || ""),
         favorite: !!item.favorite,
-        group: String(item.group || ""),
+        group: rGrp,
+        group_updated_at: rGrpUpd,
         notes: String(item.notes || ""),
         lastConnected: String(item.last_connected || ""),
         connectCount: Number(item.connect_count || 0),
-        updated_at: Number(item.updated_at || Date.now()),
+        updated_at: rUpd || Date.now(),
+        _raw_group_updated_at: Number(item.group_updated_at || 0),
       });
     }
 
@@ -309,20 +333,87 @@
       const rRec = remoteMap.get(key);
       const lDel = Number(localDeleted[key] || 0);
       const rDel = Number(remoteDeleted[key] || 0);
-      const lTs = Math.max(lRec ? Number(lRec.updated_at || 0) : 0, lDel);
-      const rTs = Math.max(rRec ? Number(rRec.updated_at || 0) : 0, rDel);
+      const lUpd = lRec ? Number(lRec.updated_at || 0) : 0;
+      const rUpd = rRec ? Number(rRec.updated_at || 0) : 0;
+      const lTs = Math.max(lUpd, lDel);
+      const rTs = Math.max(rUpd, rDel);
 
-      if (rTs > lTs) {
-        if (rDel >= (rRec ? Number(rRec.updated_at || 0) : 0)) {
-          if (localMap.has(key)) { localMap.delete(key); localChanged = true; }
-          if (localDeleted[key] !== rDel) { localDeleted[key] = rDel; localChanged = true; }
-        } else if (rRec) {
-          localMap.set(key, rRec);
+      // Caso 1: Borrado remoto más reciente
+      if (rDel > lTs && rDel >= rUpd) {
+        if (localMap.has(key)) { localMap.delete(key); localChanged = true; }
+        if (localDeleted[key] !== rDel) { localDeleted[key] = rDel; localChanged = true; }
+        continue;
+      }
+
+      // Caso 2: Borrado local más reciente
+      if (lDel > rTs && lDel >= lUpd) {
+        remoteNeedsPush = true;
+        continue;
+      }
+
+      // Caso 3: Solo existe en remoto
+      if (!lRec && rRec) {
+        const cleanRemote = { ...rRec };
+        delete cleanRemote._raw_group_updated_at;
+        localMap.set(key, cleanRemote);
+        delete localDeleted[key];
+        localChanged = true;
+        continue;
+      }
+
+      // Caso 4: Solo existe en local
+      if (lRec && !rRec) {
+        remoteNeedsPush = true;
+        continue;
+      }
+
+      // Caso 5: Existe en ambos -> fusiona grupo por su propia marca temporal (group_updated_at)
+      // para que nunca se pierdan grupos aunque updated_at sea igual o un dispositivo conecte más tarde.
+      if (lRec && rRec) {
+        const lGrp = String(lRec.group || "").trim();
+        const rGrp = String(rRec.group || "").trim();
+        const lGrpTs = Number(lRec.group_updated_at || 0) || (lGrp ? (lUpd || 1) : 0);
+        const rGrpTs = Number(rRec.group_updated_at || 0) || (rGrp ? (rUpd || 1) : 0);
+
+        let winGrp = lGrp;
+        let winGrpTs = Math.max(lGrpTs, rGrpTs);
+        if (rGrpTs > lGrpTs) {
+          winGrp = rGrp;
+          winGrpTs = rGrpTs;
+        } else if (lGrpTs > rGrpTs) {
+          winGrp = lGrp;
+          winGrpTs = lGrpTs;
+        } else if (rGrp && !lGrp) {
+          winGrp = rGrp;
+          winGrpTs = Math.max(lGrpTs, rGrpTs, 1);
+        }
+
+        if (rUpd > lUpd) {
+          const mergedRec = {
+            ...rRec,
+            password: rRec.password || lRec.password || "",
+            group: winGrp,
+            group_updated_at: winGrpTs,
+            updated_at: Math.max(rUpd, winGrpTs),
+          };
+          delete mergedRec._raw_group_updated_at;
+          localMap.set(key, mergedRec);
           delete localDeleted[key];
           localChanged = true;
+          if (rGrp !== winGrp || rRec._raw_group_updated_at !== winGrpTs) {
+            remoteNeedsPush = true;
+          }
+        } else {
+          if (lGrp !== winGrp || Number(lRec.group_updated_at || 0) !== winGrpTs) {
+            lRec.group = winGrp;
+            lRec.group_updated_at = winGrpTs;
+            lRec.updated_at = Math.max(lUpd, winGrpTs);
+            localChanged = true;
+          }
+          if (lUpd > rUpd || rGrp !== winGrp || rRec._raw_group_updated_at !== winGrpTs) {
+            remoteNeedsPush = true;
+          }
         }
-      } else if (lTs > rTs) {
-        remoteNeedsPush = true;
       }
     }
 
@@ -351,6 +442,7 @@
       const result = await new Promise((resolve, reject) => {
         const sock = new WebSocket(relayUrl);
         let stage = "pull";
+        let mergedLocalChanged = false;
         const timer = setTimeout(() => {
           try { sock.close(); } catch {}
           reject(new Error("Tiempo de espera agotado"));
@@ -377,12 +469,11 @@
               return;
             }
             if (stage === "pull" && msg.type === "vault_data") {
-              let localChanged = false;
               let needsPush = false;
               if (msg.exists && msg.nonce_b64 && msg.ciphertext_b64) {
                 const remoteObj = await AOCrypto.decryptVaultPayload(keys.encKey, msg.nonce_b64, msg.ciphertext_b64);
                 const merged = mergeSyncPayload(remoteObj);
-                localChanged = merged.localChanged;
+                mergedLocalChanged = merged.localChanged;
                 needsPush = merged.remoteNeedsPush;
               } else {
                 needsPush = loadPeers().length > 0;
@@ -403,12 +494,12 @@
               } else {
                 clearTimeout(timer);
                 sock.close();
-                resolve({ localChanged });
+                resolve({ localChanged: mergedLocalChanged });
               }
             } else if (stage === "push" && msg.type === "vault_saved") {
               clearTimeout(timer);
               sock.close();
-              resolve({ localChanged: false });
+              resolve({ localChanged: mergedLocalChanged });
             }
           } catch (err) {
             clearTimeout(timer);
@@ -1576,8 +1667,10 @@
         const peers = loadPeers();
         const item = peers.find((x) => x.id === p.id);
         if (item) {
+          const nowMs = Date.now();
           item.group = next.trim();
-          item.updated_at = Date.now();
+          item.group_updated_at = Math.max(Number(item.group_updated_at || 0) + 1, nowMs);
+          item.updated_at = Math.max(Number(item.updated_at || 0), item.group_updated_at);
           savePeers(peers);
           renderPeerList();
           triggerCloudSync();
@@ -1918,12 +2011,19 @@
     const peers = loadPeers();
     const item = peers.find((x) => x.id === editingPeerId);
     if (item) {
+      const nowMs = Date.now();
       item.alias = $("m-alias").value.trim() || item.id;
-      if ($("m-group")) item.group = $("m-group").value.trim();
+      if ($("m-group")) {
+        const nextGroup = $("m-group").value.trim();
+        if (nextGroup !== String(item.group || "").trim()) {
+          item.group = nextGroup;
+          item.group_updated_at = Math.max(Number(item.group_updated_at || 0) + 1, nowMs);
+        }
+      }
       item.relayUrl = $("m-relay").value.trim() || defaultRelayUrl();
       const newPwd = $("m-pwd").value.trim();
       if (newPwd) item.password = newPwd;
-      item.updated_at = Date.now();
+      item.updated_at = Math.max(Number(item.updated_at || 0), nowMs, Number(item.group_updated_at || 0));
       savePeers(peers);
       renderPeerList();
       triggerCloudSync();
