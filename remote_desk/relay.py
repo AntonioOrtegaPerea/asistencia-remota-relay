@@ -61,6 +61,7 @@ class RelaySession:
     salt_b64: str
     auth_key_b64: str
     client_ws: ServerConnection | None = None
+    awaiting_host_reset: bool = False
     connected_at: float = field(default_factory=time.time)
     failed_attempts: int = 0
     locked_until: float = 0.0
@@ -228,6 +229,14 @@ class RelayServer:
         target = session.client_ws if role == "host" else session.host_ws
         if target is None:
             return
+        # Tras reemplazar una sesión colgada, descarta paquetes residuales (seq > 1)
+        # de la sesión vieja hasta que el Host envíe el nuevo saludo (seq == 1).
+        if role == "host" and session.awaiting_host_reset:
+            if len(data) >= 8:
+                seq = int.from_bytes(data[:8], "big")
+                if seq > 1:
+                    return
+                session.awaiting_host_reset = False
         try:
             await target.send(data)
         except ConnectionClosed:
@@ -250,6 +259,8 @@ class RelayServer:
             await self._on_authenticate(ws, msg)
         elif msg_type == "disconnect_client":
             await self._on_host_kick_client(ws)
+        elif msg_type == "client_disconnect":
+            await self._on_client_disconnect(ws)
         elif msg_type == "vault_pull":
             await self._on_vault_pull(ws, msg)
         elif msg_type == "vault_push":
@@ -412,13 +423,6 @@ class RelayServer:
             )
             return
 
-        if session.client_ws is not None:
-            await self._send_json(
-                ws,
-                {"type": "error", "message": "Este equipo ya está siendo controlado por otro cliente."},
-            )
-            return
-
         nonce = os.urandom(16)
         session.pending_nonces[ws] = nonce
         await self._send_json(
@@ -453,10 +457,6 @@ class RelayServer:
             await self._send_json(ws, {"type": "error", "message": "Desafío expirado. Reintenta."})
             return
 
-        if session.client_ws is not None:
-            await self._send_json(ws, {"type": "error", "message": "El equipo ya está ocupado."})
-            return
-
         if not verify_auth_proof(session.auth_key_b64, nonce, proof_b64):
             session.failed_attempts += 1
             if session.failed_attempts >= MAX_FAILED_ATTEMPTS:
@@ -475,12 +475,39 @@ class RelayServer:
             return
 
         session.failed_attempts = 0
+
+        # Si había una sesión de cliente anterior (colgada tras proxy o cambio PC <-> iPhone),
+        # como este cliente YA demostró conocer la contraseña, la reemplaza limpiamente al instante.
+        replaced_old = False
+        if session.client_ws is not None and session.client_ws is not ws:
+            replaced_old = True
+            old_client = session.client_ws
+            session.client_ws = None
+            self._ws_to_role.pop(old_client, None)
+            logger.info("Reemplazando sesión de cliente anterior/colgada en %s", session_id)
+            await self._send_json(
+                old_client,
+                {"type": "peer_disconnected", "reason": "Sesión reemplazada por una nueva conexión."},
+            )
+            try:
+                await old_client.close()
+            except Exception:
+                pass
+            await self._send_json(
+                session.host_ws,
+                {"type": "peer_disconnected", "reason": "Reconexión de cliente."},
+            )
+            # Drena cualquier paquete residual (incl. seq=1) de la sesión anterior mientras client_ws es None
+            await asyncio.sleep(0.18)
+
         # Verifica primero que el Host siga vivo enviándole 'paired' antes de confirmar al Cliente
+        session.awaiting_host_reset = True
         try:
             await session.host_ws.send(
                 json.dumps({"type": "paired", "role": "host", "session_id": session_id}, separators=(",", ":"))
             )
         except Exception:
+            session.awaiting_host_reset = False
             logger.info("Host %s no respondió al emparejar (socket zombi limpiado)", session_id)
             await self._cleanup_connection(session.host_ws)
             await self._send_json(
@@ -491,9 +518,25 @@ class RelayServer:
 
         session.client_ws = ws
         self._ws_to_role[ws] = (session_id, "client")
-        logger.info("Cliente emparejado con sesión %s", session_id)
+        logger.info("Cliente emparejado con sesión %s (reemplazo=%s)", session_id, replaced_old)
 
         await self._send_json(ws, {"type": "paired", "role": "client", "session_id": session_id})
+
+    async def _on_client_disconnect(self, ws: ServerConnection) -> None:
+        """Libera la sesión del cliente de inmediato al pulsar Desconectar/Salir (sin esperar al proxy)."""
+        mapping = self._ws_to_role.get(ws)
+        if not mapping or mapping[1] != "client":
+            return
+        session_id = mapping[0]
+        self._ws_to_role.pop(ws, None)
+        session = self._sessions.get(session_id)
+        if session and session.client_ws is ws:
+            session.client_ws = None
+            logger.info("Cliente cerró sesión limpiamente en %s", session_id)
+            await self._send_json(
+                session.host_ws,
+                {"type": "peer_disconnected", "reason": "El cliente cerró la sesión."},
+            )
 
     async def _on_host_kick_client(self, ws: ServerConnection) -> None:
         mapping = self._ws_to_role.get(ws)
