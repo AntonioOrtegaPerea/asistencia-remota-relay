@@ -62,6 +62,7 @@ class RelaySession:
     auth_key_b64: str
     client_ws: ServerConnection | None = None
     awaiting_host_reset: bool = False
+    agent_version: str = ""
     connected_at: float = field(default_factory=time.time)
     failed_attempts: int = 0
     locked_until: float = 0.0
@@ -275,11 +276,15 @@ class RelayServer:
     async def _on_check_presence(self, ws: ServerConnection, msg: dict[str, Any]) -> None:
         raw_ids = msg.get("session_ids")
         if not isinstance(raw_ids, list):
-            await self._send_json(ws, {"type": "presence_status", "statuses": {}, "uptime_seconds": {}})
+            await self._send_json(
+                ws,
+                {"type": "presence_status", "statuses": {}, "uptime_seconds": {}, "versions": {}},
+            )
             return
         now = time.time()
         statuses: dict[str, str] = {}
         uptime_seconds: dict[str, int] = {}
+        versions: dict[str, str] = {}
         for item in raw_ids[:200]:
             sid = normalize_session_id(str(item))
             if not sid:
@@ -290,15 +295,18 @@ class RelayServer:
             elif session.client_ws is not None:
                 statuses[sid] = "busy"
                 uptime_seconds[sid] = max(0, int(now - session.connected_at))
+                versions[sid] = session.agent_version
             else:
                 statuses[sid] = "online"
                 uptime_seconds[sid] = max(0, int(now - session.connected_at))
+                versions[sid] = session.agent_version
         await self._send_json(
             ws,
             {
                 "type": "presence_status",
                 "statuses": statuses,
                 "uptime_seconds": uptime_seconds,
+                "versions": versions,
             },
         )
 
@@ -360,6 +368,7 @@ class RelayServer:
         session_id = normalize_session_id(str(msg.get("session_id", "")))
         salt_b64 = str(msg.get("salt_b64", ""))
         auth_key_b64 = str(msg.get("auth_key_b64", ""))
+        agent_version = str(msg.get("agent_version", "") or "").strip()[:32]
         if not session_id or not salt_b64 or not auth_key_b64:
             await self._send_json(ws, {"type": "error", "message": "Datos de registro incompletos."})
             return
@@ -399,6 +408,7 @@ class RelayServer:
             host_ws=ws,
             salt_b64=salt_b64,
             auth_key_b64=auth_key_b64,
+            agent_version=agent_version,
         )
         self._ws_to_role[ws] = (session_id, "host")
         logger.info("Host registrado: %s", session_id)
