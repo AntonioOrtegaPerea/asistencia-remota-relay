@@ -1223,6 +1223,11 @@
     if (startupRescueTimer) { clearTimeout(startupRescueTimer); startupRescueTimer = null; }
     if (startupFailTimer) { clearTimeout(startupFailTimer); startupFailTimer = null; }
     if (ws) {
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send('{"type":"client_disconnect"}');
+        }
+      } catch {}
       try { ws.close(); } catch {}
       ws = null;
     }
@@ -1230,6 +1235,7 @@
   }
 
   function closeViewer() {
+    const prevId = activeSessionMeta && activeSessionMeta.id;
     cleanupSocketOnly();
     exitNativeFullscreenIfActive();
     forceRotate90 = false;
@@ -1242,8 +1248,16 @@
     $("viewer-view").classList.add("hidden");
     $("console-view").classList.remove("hidden");
     $("ios-kb-input").blur();
-    refreshPresence();
+    if (prevId && peerPresence[prevId] === "busy") {
+      peerPresence[prevId] = "online";
+      renderPeerList();
+    }
+    setTimeout(refreshPresence, 600);
   }
+
+  window.addEventListener("pagehide", () => {
+    if (connected) cleanupSocketOnly();
+  });
 
   // =========================================================================
   // Transferencia de archivos desde iPhone al PC Windows
