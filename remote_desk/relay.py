@@ -63,6 +63,8 @@ class RelaySession:
     client_ws: ServerConnection | None = None
     awaiting_host_reset: bool = False
     agent_version: str = ""
+    cpu_pct: int | None = None
+    ram_pct: int | None = None
     connected_at: float = field(default_factory=time.time)
     failed_attempts: int = 0
     locked_until: float = 0.0
@@ -269,22 +271,43 @@ class RelayServer:
         elif msg_type == "check_presence":
             await self._on_check_presence(ws, msg)
         elif msg_type == "ping":
+            mapping = self._ws_to_role.get(ws)
+            if mapping and mapping[1] == "host":
+                session = self._sessions.get(mapping[0])
+                if session is not None:
+                    self._apply_host_metrics(session, msg)
             await self._send_json(ws, {"type": "pong"})
         else:
             await self._send_json(ws, {"type": "error", "message": f"Comando desconocido: {msg_type}"})
+
+    @staticmethod
+    def _apply_host_metrics(session: RelaySession, msg: dict[str, Any]) -> None:
+        raw_cpu = msg.get("cpu")
+        raw_ram = msg.get("ram")
+        if raw_cpu is not None:
+            try:
+                session.cpu_pct = max(0, min(100, int(raw_cpu)))
+            except (TypeError, ValueError):
+                pass
+        if raw_ram is not None:
+            try:
+                session.ram_pct = max(0, min(100, int(raw_ram)))
+            except (TypeError, ValueError):
+                pass
 
     async def _on_check_presence(self, ws: ServerConnection, msg: dict[str, Any]) -> None:
         raw_ids = msg.get("session_ids")
         if not isinstance(raw_ids, list):
             await self._send_json(
                 ws,
-                {"type": "presence_status", "statuses": {}, "uptime_seconds": {}, "versions": {}},
+                {"type": "presence_status", "statuses": {}, "uptime_seconds": {}, "versions": {}, "metrics": {}},
             )
             return
         now = time.time()
         statuses: dict[str, str] = {}
         uptime_seconds: dict[str, int] = {}
         versions: dict[str, str] = {}
+        metrics: dict[str, dict[str, int]] = {}
         for item in raw_ids[:200]:
             sid = normalize_session_id(str(item))
             if not sid:
@@ -292,14 +315,17 @@ class RelayServer:
             session = self._sessions.get(sid)
             if session is None:
                 statuses[sid] = "offline"
-            elif session.client_ws is not None:
-                statuses[sid] = "busy"
-                uptime_seconds[sid] = max(0, int(now - session.connected_at))
-                versions[sid] = session.agent_version
             else:
-                statuses[sid] = "online"
+                statuses[sid] = "busy" if session.client_ws is not None else "online"
                 uptime_seconds[sid] = max(0, int(now - session.connected_at))
                 versions[sid] = session.agent_version
+                if session.cpu_pct is not None or session.ram_pct is not None:
+                    m_entry: dict[str, int] = {}
+                    if session.cpu_pct is not None:
+                        m_entry["cpu"] = session.cpu_pct
+                    if session.ram_pct is not None:
+                        m_entry["ram"] = session.ram_pct
+                    metrics[sid] = m_entry
         await self._send_json(
             ws,
             {
@@ -307,6 +333,7 @@ class RelayServer:
                 "statuses": statuses,
                 "uptime_seconds": uptime_seconds,
                 "versions": versions,
+                "metrics": metrics,
             },
         )
 
@@ -403,13 +430,15 @@ class RelayServer:
             await self._send_json(existing.client_ws, {"type": "peer_disconnected", "reason": "Host reiniciado"})
             self._ws_to_role.pop(existing.client_ws, None)
 
-        self._sessions[session_id] = RelaySession(
+        new_session = RelaySession(
             session_id=session_id,
             host_ws=ws,
             salt_b64=salt_b64,
             auth_key_b64=auth_key_b64,
             agent_version=agent_version,
         )
+        self._apply_host_metrics(new_session, msg)
+        self._sessions[session_id] = new_session
         self._ws_to_role[ws] = (session_id, "host")
         logger.info("Host registrado: %s", session_id)
         await self._send_json(ws, {"type": "registered", "session_id": session_id})
