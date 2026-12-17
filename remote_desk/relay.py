@@ -65,6 +65,9 @@ class RelaySession:
     agent_version: str = ""
     cpu_pct: int | None = None
     ram_pct: int | None = None
+    disk_pct: int | None = None
+    disk_used_pct: int | None = None
+    hardware: dict[str, Any] | None = None
     connected_at: float = field(default_factory=time.time)
     failed_attempts: int = 0
     locked_until: float = 0.0
@@ -282,25 +285,53 @@ class RelayServer:
 
     @staticmethod
     def _apply_host_metrics(session: RelaySession, msg: dict[str, Any]) -> None:
-        raw_cpu = msg.get("cpu")
-        raw_ram = msg.get("ram")
-        if raw_cpu is not None:
-            try:
-                session.cpu_pct = max(0, min(100, int(raw_cpu)))
-            except (TypeError, ValueError):
-                pass
-        if raw_ram is not None:
-            try:
-                session.ram_pct = max(0, min(100, int(raw_ram)))
-            except (TypeError, ValueError):
-                pass
+        for key, attr in (
+            ("cpu", "cpu_pct"),
+            ("ram", "ram_pct"),
+            ("disk", "disk_pct"),
+            ("disk_used", "disk_used_pct"),
+        ):
+            raw = msg.get(key)
+            if raw is not None:
+                try:
+                    setattr(session, attr, max(0, min(100, int(raw))))
+                except (TypeError, ValueError):
+                    pass
+
+    @staticmethod
+    def _apply_host_hardware(session: RelaySession, msg: dict[str, Any]) -> None:
+        raw_hw = msg.get("hardware")
+        if not isinstance(raw_hw, dict):
+            return
+        clean: dict[str, Any] = {}
+        cpu_name = str(raw_hw.get("cpu_name") or "").strip()[:80]
+        cpu_short = str(raw_hw.get("cpu_short") or "").strip()[:36]
+        if cpu_name:
+            clean["cpu_name"] = cpu_name
+        if cpu_short:
+            clean["cpu_short"] = cpu_short
+        for k, hi in (("cores", 512), ("ram_gb", 4096), ("disk_gb", 100000), ("score", 100)):
+            if k in raw_hw and raw_hw[k] is not None:
+                try:
+                    clean[k] = max(0, min(hi, int(raw_hw[k])))
+                except (TypeError, ValueError):
+                    pass
+        if clean:
+            session.hardware = clean
 
     async def _on_check_presence(self, ws: ServerConnection, msg: dict[str, Any]) -> None:
         raw_ids = msg.get("session_ids")
         if not isinstance(raw_ids, list):
             await self._send_json(
                 ws,
-                {"type": "presence_status", "statuses": {}, "uptime_seconds": {}, "versions": {}, "metrics": {}},
+                {
+                    "type": "presence_status",
+                    "statuses": {},
+                    "uptime_seconds": {},
+                    "versions": {},
+                    "metrics": {},
+                    "hardware": {},
+                },
             )
             return
         now = time.time()
@@ -308,6 +339,7 @@ class RelayServer:
         uptime_seconds: dict[str, int] = {}
         versions: dict[str, str] = {}
         metrics: dict[str, dict[str, int]] = {}
+        hardware: dict[str, dict[str, Any]] = {}
         for item in raw_ids[:200]:
             sid = normalize_session_id(str(item))
             if not sid:
@@ -319,13 +351,19 @@ class RelayServer:
                 statuses[sid] = "busy" if session.client_ws is not None else "online"
                 uptime_seconds[sid] = max(0, int(now - session.connected_at))
                 versions[sid] = session.agent_version
-                if session.cpu_pct is not None or session.ram_pct is not None:
-                    m_entry: dict[str, int] = {}
-                    if session.cpu_pct is not None:
-                        m_entry["cpu"] = session.cpu_pct
-                    if session.ram_pct is not None:
-                        m_entry["ram"] = session.ram_pct
+                m_entry: dict[str, int] = {}
+                if session.cpu_pct is not None:
+                    m_entry["cpu"] = session.cpu_pct
+                if session.ram_pct is not None:
+                    m_entry["ram"] = session.ram_pct
+                if session.disk_pct is not None:
+                    m_entry["disk"] = session.disk_pct
+                if session.disk_used_pct is not None:
+                    m_entry["disk_used"] = session.disk_used_pct
+                if m_entry:
                     metrics[sid] = m_entry
+                if session.hardware:
+                    hardware[sid] = session.hardware
         await self._send_json(
             ws,
             {
@@ -334,6 +372,7 @@ class RelayServer:
                 "uptime_seconds": uptime_seconds,
                 "versions": versions,
                 "metrics": metrics,
+                "hardware": hardware,
             },
         )
 
@@ -438,6 +477,7 @@ class RelayServer:
             agent_version=agent_version,
         )
         self._apply_host_metrics(new_session, msg)
+        self._apply_host_hardware(new_session, msg)
         self._sessions[session_id] = new_session
         self._ws_to_role[ws] = (session_id, "host")
         logger.info("Host registrado: %s", session_id)
