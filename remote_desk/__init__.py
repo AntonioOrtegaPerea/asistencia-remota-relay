@@ -1,5 +1,5 @@
 """Asistencia Remota Antonio Ortega — Control remoto profesional para Windows."""
 
-__version__ = "3.3.3"
+__version__ = "3.3.8"
 __app_name__ = "Asistencia Remota Antonio Ortega"
 __short_name__ = "AsistenciaRemotaAntonioOrtega"

@@ -279,6 +279,8 @@ class RelayServer:
                 session = self._sessions.get(mapping[0])
                 if session is not None:
                     self._apply_host_metrics(session, msg)
+                    if "hardware" in msg:
+                        self._apply_host_hardware(session, msg)
             await self._send_json(ws, {"type": "pong"})
         else:
             await self._send_json(ws, {"type": "error", "message": f"Comando desconocido: {msg_type}"})
@@ -316,6 +318,13 @@ class RelayServer:
                     clean[k] = max(0, min(hi, int(raw_hw[k])))
                 except (TypeError, ValueError):
                     pass
+        os_name = str(raw_hw.get("os_name") or "").strip()[:32]
+        if os_name:
+            clean["os_name"] = os_name
+        if raw_hw.get("os_bits") in (32, 64, "32", "64"):
+            clean["os_bits"] = int(raw_hw["os_bits"])
+        if isinstance(raw_hw.get("os_activated"), bool):
+            clean["os_activated"] = raw_hw["os_activated"]
         if clean:
             session.hardware = clean
 
