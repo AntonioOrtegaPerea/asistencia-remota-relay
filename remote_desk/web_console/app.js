@@ -5,6 +5,8 @@
   const DEFAULT_PASSWORD = "AntonioOrtega@";
   const PEERS_KEY = "ao_remote_peers_v1";
   const DELETED_KEY = "ao_remote_deleted_v1";
+  const CUSTOM_GROUPS_KEY = "ao_custom_groups_v1";
+  const DELETED_GROUPS_KEY = "ao_deleted_groups_v1";
   const RELAY_KEY = "ao_remote_relay_url_v1";
   const COLLAPSED_GROUPS_KEY = "ao_collapsed_groups_v1";
 
@@ -97,6 +99,115 @@
     localStorage.setItem(DELETED_KEY, JSON.stringify(obj));
   }
 
+  let lastServerTs = 0;
+
+  function noteServerTs(tsMs) {
+    const n = Number(tsMs || 0);
+    if (isFinite(n) && n > lastServerTs) lastServerTs = n;
+  }
+
+  function nextTs() {
+    const t = Math.max(Date.now(), lastServerTs + 1);
+    lastServerTs = t;
+    return t;
+  }
+
+  function loadCustomGroups() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(CUSTOM_GROUPS_KEY) || "{}");
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+      const out = {};
+      for (const [k, v] of Object.entries(raw)) {
+        const clean = String(k || "").trim();
+        if (clean) out[clean] = Number(v || 0) || 1;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  function saveCustomGroups(obj) {
+    localStorage.setItem(CUSTOM_GROUPS_KEY, JSON.stringify(obj || {}));
+  }
+
+  function loadDeletedGroups() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(DELETED_GROUPS_KEY) || "{}");
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+      const out = {};
+      for (const [k, v] of Object.entries(raw)) {
+        const clean = String(k || "").trim();
+        if (clean) out[clean] = Number(v || 0) || 1;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  function saveDeletedGroups(obj) {
+    localStorage.setItem(DELETED_GROUPS_KEY, JSON.stringify(obj || {}));
+  }
+
+  function registerGroupName(name, tsMs) {
+    const clean = String(name || "").trim();
+    if (!clean) return;
+    const ts = Number(tsMs || 0) || nextTs();
+    const groups = loadCustomGroups();
+    const delGroups = loadDeletedGroups();
+    groups[clean] = Math.max(Number(groups[clean] || 0) + 1, ts);
+    delete delGroups[clean];
+    saveCustomGroups(groups);
+    saveDeletedGroups(delGroups);
+  }
+
+  function createGroup(name) {
+    const clean = String(name || "").trim();
+    if (!clean) return false;
+    registerGroupName(clean, nextTs());
+    renderPeerList();
+    triggerCloudSync();
+    return true;
+  }
+
+  function renameGroup(oldName, newName) {
+    const oldClean = String(oldName || "").trim();
+    const oldLow = oldClean.toLowerCase();
+    const newClean = String(newName || "").trim();
+    if (!oldLow) return;
+    const nowMs = nextTs();
+    const groups = loadCustomGroups();
+    const delGroups = loadDeletedGroups();
+    let removedCustom = false;
+    for (const k of Object.keys(groups)) {
+      if (k.trim().toLowerCase() === oldLow) {
+        delete groups[k];
+        delGroups[k] = nowMs;
+        removedCustom = true;
+      }
+    }
+    if (!removedCustom) delGroups[oldClean] = nowMs;
+    if (newClean) {
+      groups[newClean] = Math.max(Number(groups[newClean] || 0) + 1, nowMs);
+      delete delGroups[newClean];
+    }
+    saveCustomGroups(groups);
+    saveDeletedGroups(delGroups);
+
+    const peers = loadPeers();
+    peers.forEach((p) => {
+      if (String(p.group || "").trim().toLowerCase() === oldLow) {
+        p.group = newClean;
+        p.group_updated_at = Math.max(Number(p.group_updated_at || 0) + 1, nowMs);
+        p.updated_at = Math.max(Number(p.updated_at || 0), p.group_updated_at);
+      }
+    });
+    savePeers(peers);
+    renderPeerList();
+    triggerCloudSync();
+  }
+
   function makePeerKey(mode, target) {
     const m = mode === "direct" ? "direct" : "relay";
     const t = m === "relay" ? normalizeSessionId(target) : String(target || "").trim().toLowerCase();
@@ -112,7 +223,7 @@
     saveDeleted(deleted);
 
     const now = new Date().toISOString().slice(0, 16).replace("T", " ");
-    const nowMs = Date.now();
+    const nowMs = nextTs();
     let rec = list.find((p) => p.id === normId || p.key === key);
     if (!rec) {
       rec = {
@@ -278,15 +389,53 @@
         updated_at: upd,
       };
     });
-    return { version: 2, peers, deleted: loadDeleted() };
+    return {
+      version: 3,
+      peers,
+      deleted: loadDeleted(),
+      groups: loadCustomGroups(),
+      deleted_groups: loadDeletedGroups(),
+    };
   }
 
   function mergeSyncPayload(remote) {
     const localList = loadPeers();
     const localMap = new Map(localList.map((p) => [makePeerKey(p.mode || "relay", p.id), p]));
     const localDeleted = loadDeleted();
+    const localGroups = loadCustomGroups();
+    const localDelGroups = loadDeletedGroups();
     const remoteDeleted = (remote && typeof remote.deleted === "object" && remote.deleted) ? remote.deleted : {};
+    const remoteGroups = (remote && typeof remote.groups === "object" && remote.groups && !Array.isArray(remote.groups)) ? remote.groups : {};
+    const remoteDelGroups = (remote && typeof remote.deleted_groups === "object" && remote.deleted_groups && !Array.isArray(remote.deleted_groups)) ? remote.deleted_groups : {};
     const remoteMap = new Map();
+
+    let localChanged = false;
+    let remoteNeedsPush = false;
+
+    // Fusiona registro explícito de grupos (creados, renombrados o eliminados en cualquier Maestro o iPhone)
+    const allGroupNames = new Set([
+      ...Object.keys(localGroups),
+      ...Object.keys(localDelGroups),
+      ...Object.keys(remoteGroups).map((g) => String(g || "").trim()).filter(Boolean),
+      ...Object.keys(remoteDelGroups).map((g) => String(g || "").trim()).filter(Boolean),
+    ]);
+    for (const gname of allGroupNames) {
+      const lG = Number(localGroups[gname] || 0);
+      const rG = Number(remoteGroups[gname] || 0);
+      const lDg = Number(localDelGroups[gname] || 0);
+      const rDg = Number(remoteDelGroups[gname] || 0);
+      const winAlive = Math.max(lG, rG);
+      const winDel = Math.max(lDg, rDg);
+      if (winDel > winAlive) {
+        if (gname in localGroups) { delete localGroups[gname]; localChanged = true; }
+        if (localDelGroups[gname] !== winDel) { localDelGroups[gname] = winDel; localChanged = true; }
+        if (rG > 0 || rDg !== winDel) remoteNeedsPush = true;
+      } else if (winAlive > 0) {
+        if (localGroups[gname] !== winAlive) { localGroups[gname] = winAlive; localChanged = true; }
+        if (gname in localDelGroups) { delete localDelGroups[gname]; localChanged = true; }
+        if (rG !== winAlive || rDg > 0) remoteNeedsPush = true;
+      }
+    }
 
     for (const item of (remote && Array.isArray(remote.peers) ? remote.peers : [])) {
       if (!item || typeof item !== "object") continue;
@@ -324,9 +473,6 @@
       ...Object.keys(localDeleted),
       ...Object.keys(remoteDeleted),
     ]);
-
-    let localChanged = false;
-    let remoteNeedsPush = false;
 
     for (const key of allKeys) {
       const lRec = localMap.get(key);
@@ -420,6 +566,8 @@
     if (localChanged) {
       savePeers(Array.from(localMap.values()));
       saveDeleted(localDeleted);
+      saveCustomGroups(localGroups);
+      saveDeletedGroups(localDelGroups);
     }
     return { localChanged, remoteNeedsPush };
   }
@@ -443,10 +591,29 @@
         const sock = new WebSocket(relayUrl);
         let stage = "pull";
         let mergedLocalChanged = false;
+        let baseServerTs = 0;
+        let pushAttempts = 0;
         const timer = setTimeout(() => {
           try { sock.close(); } catch {}
           reject(new Error("Tiempo de espera agotado"));
         }, 45000);
+
+        const sendPush = async () => {
+          pushAttempts += 1;
+          stage = "push";
+          const payload = exportSyncPayload();
+          const enc = await AOCrypto.encryptVaultPayload(keys.encKey, payload);
+          const pushTs = Math.max(Date.now(), baseServerTs + 1);
+          sock.send(JSON.stringify({
+            type: "vault_push",
+            vault_id: keys.vaultId,
+            auth_token: keys.authToken,
+            base_updated_at: baseServerTs,
+            updated_at: pushTs,
+            nonce_b64: enc.nonceB64,
+            ciphertext_b64: enc.ciphertextB64,
+          }));
+        };
 
         sock.onopen = () => {
           sock.send(JSON.stringify({
@@ -468,35 +635,43 @@
               reject(new Error(msg.message || "Error de sincronización"));
               return;
             }
+            if (msg.server_time) noteServerTs(msg.server_time);
+
             if (stage === "pull" && msg.type === "vault_data") {
               let needsPush = false;
               if (msg.exists && msg.nonce_b64 && msg.ciphertext_b64) {
+                baseServerTs = Number(msg.updated_at || 0);
+                if (baseServerTs) noteServerTs(baseServerTs);
                 const remoteObj = await AOCrypto.decryptVaultPayload(keys.encKey, msg.nonce_b64, msg.ciphertext_b64);
                 const merged = mergeSyncPayload(remoteObj);
                 mergedLocalChanged = merged.localChanged;
                 needsPush = merged.remoteNeedsPush;
               } else {
-                needsPush = loadPeers().length > 0;
+                needsPush = loadPeers().length > 0 || Object.keys(loadCustomGroups()).length > 0;
               }
 
               if (needsPush) {
-                stage = "push";
-                const payload = exportSyncPayload();
-                const enc = await AOCrypto.encryptVaultPayload(keys.encKey, payload);
-                sock.send(JSON.stringify({
-                  type: "vault_push",
-                  vault_id: keys.vaultId,
-                  auth_token: keys.authToken,
-                  updated_at: Date.now(),
-                  nonce_b64: enc.nonceB64,
-                  ciphertext_b64: enc.ciphertextB64,
-                }));
+                await sendPush();
+              } else {
+                clearTimeout(timer);
+                sock.close();
+                resolve({ localChanged: mergedLocalChanged });
+              }
+            } else if (stage === "push" && msg.type === "vault_conflict" && msg.nonce_b64 && msg.ciphertext_b64) {
+              baseServerTs = Number(msg.updated_at || 0);
+              if (baseServerTs) noteServerTs(baseServerTs);
+              const conflictObj = await AOCrypto.decryptVaultPayload(keys.encKey, msg.nonce_b64, msg.ciphertext_b64);
+              const merged = mergeSyncPayload(conflictObj);
+              mergedLocalChanged = mergedLocalChanged || merged.localChanged;
+              if (merged.remoteNeedsPush && pushAttempts < 3) {
+                await sendPush();
               } else {
                 clearTimeout(timer);
                 sock.close();
                 resolve({ localChanged: mergedLocalChanged });
               }
             } else if (stage === "push" && msg.type === "vault_saved") {
+              if (msg.updated_at) noteServerTs(msg.updated_at);
               clearTimeout(timer);
               sock.close();
               resolve({ localChanged: mergedLocalChanged });
@@ -510,7 +685,7 @@
       });
 
       if (result.localChanged) renderPeerList();
-      setSyncLabel("☁️ Sincronizado (PC + iPhone)", "var(--success)");
+      setSyncLabel("☁️ Sincronizado (Maestros + iPhone)", "var(--success)");
       refreshPresence();
     } catch {
       setSyncLabel("☁️ Sin conexión al servidor", "var(--muted)");
@@ -1595,12 +1770,16 @@
   let editingPeerId = null;
 
   function listUniqueGroups(allPeers) {
-    const set = new Set();
+    const byLow = new Map();
+    Object.keys(loadCustomGroups()).forEach((g) => {
+      const gc = String(g || "").trim();
+      if (gc && !byLow.has(gc.toLowerCase())) byLow.set(gc.toLowerCase(), gc);
+    });
     allPeers.forEach((p) => {
       const g = String(p.group || "").trim();
-      if (g) set.add(g);
+      if (g) byLow.set(g.toLowerCase(), g);
     });
-    return Array.from(set).sort((a, b) => a.localeCompare(b, "es", { sensitivity: "base" }));
+    return Array.from(byLow.values()).sort((a, b) => a.localeCompare(b, "es", { sensitivity: "base" }));
   }
 
   function refreshGroupFilterSelect(groups) {
@@ -1681,10 +1860,12 @@
         const peers = loadPeers();
         const item = peers.find((x) => x.id === p.id);
         if (item) {
-          const nowMs = Date.now();
-          item.group = next.trim();
+          const nowMs = nextTs();
+          const cleanG = next.trim();
+          item.group = cleanG;
           item.group_updated_at = Math.max(Number(item.group_updated_at || 0) + 1, nowMs);
           item.updated_at = Math.max(Number(item.updated_at || 0), item.group_updated_at);
+          if (cleanG) registerGroupName(cleanG, nowMs);
           savePeers(peers);
           renderPeerList();
           triggerCloudSync();
@@ -1699,7 +1880,7 @@
         const item = peers.find((x) => x.id === p.id);
         if (item) {
           item.alias = next.trim();
-          item.updated_at = Date.now();
+          item.updated_at = nextTs();
           savePeers(peers);
           renderPeerList();
           triggerCloudSync();
@@ -1712,7 +1893,7 @@
       const item = peers.find((x) => x.id === p.id);
       if (item) {
         item.favorite = !item.favorite;
-        item.updated_at = Date.now();
+        item.updated_at = nextTs();
         savePeers(peers);
         renderPeerList();
         triggerCloudSync();
@@ -1724,7 +1905,7 @@
     div.querySelector('[data-act="delete"]').onclick = () => {
       if (confirm(`¿Eliminar '${p.alias || p.id}' de tu lista?`)) {
         const deleted = loadDeleted();
-        deleted[p.key || makePeerKey(p.mode || "relay", p.id)] = Date.now();
+        deleted[p.key || makePeerKey(p.mode || "relay", p.id)] = nextTs();
         saveDeleted(deleted);
         savePeers(loadPeers().filter((x) => x.id !== p.id));
         renderPeerList();
@@ -1776,11 +1957,6 @@
     const container = $("peer-list");
     container.innerHTML = "";
 
-    if (!list.length) {
-      container.innerHTML = `<div class="empty-state">No hay equipos que coincidan. Conéctate arriba o pulsa Sincronizar.</div>`;
-      return;
-    }
-
     const nowSec = Date.now() / 1000;
 
     // Si existen grupos y está seleccionado "Todos los grupos", muestra carpetas plegables igual que en Windows
@@ -1797,10 +1973,21 @@
         }
       });
 
+      allGroups.forEach((g) => {
+        if (!grouped.has(g) && (!q || g.toLowerCase().includes(q))) {
+          grouped.set(g, []);
+        }
+      });
+
       const collapsedMap = loadCollapsedGroups();
       const orderedNames = Array.from(grouped.keys()).sort((a, b) => a.localeCompare(b, "es", { sensitivity: "base" }));
 
-      const appendGroupSection = (groupKey, icon, title, items) => {
+      if (!orderedNames.length && !ungrouped.length) {
+        container.innerHTML = `<div class="empty-state">No hay equipos que coincidan. Conéctate arriba o pulsa Sincronizar.</div>`;
+        return;
+      }
+
+      const appendGroupSection = (groupKey, icon, title, items, editable) => {
         const sec = document.createElement("div");
         sec.className = "group-section";
 
@@ -1820,12 +2007,39 @@
             <span class="group-arrow">${isCollapsed ? "▸" : "▾"}</span>
             <span class="group-title">${icon} ${escapeHtml(title)}</span>
           </span>
-          <span class="group-count${gOnline === 0 ? " none-online" : ""}">🟢 ${gOnline}/${items.length}</span>
+          <span class="group-header-right">
+            ${editable ? `<span class="group-edit-btn" role="button" title="Renombrar o quitar grupo">✏️</span>` : ""}
+            <span class="group-count${gOnline === 0 ? " none-online" : ""}">🟢 ${gOnline}/${items.length}</span>
+          </span>
         `;
+
+        if (editable) {
+          const editBtn = hdr.querySelector(".group-edit-btn");
+          if (editBtn) {
+            editBtn.onclick = (ev) => {
+              ev.stopPropagation();
+              const next = prompt(
+                `Renombrar grupo '${title}' (deja vacío para quitar el grupo y mover equipos a 'Sin grupo'):`,
+                title
+              );
+              if (next !== null && next.trim() !== title) {
+                renameGroup(title, next.trim());
+              }
+            };
+          }
+        }
 
         const body = document.createElement("div");
         body.className = "group-body" + (isCollapsed ? " collapsed" : "");
-        items.forEach((p) => body.appendChild(buildPeerCard(p, nowSec)));
+        if (items.length) {
+          items.forEach((p) => body.appendChild(buildPeerCard(p, nowSec)));
+        } else {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.style.padding = "10px";
+          empty.textContent = "Grupo vacío (asigna equipos pulsando 📁 Agrupar)";
+          body.appendChild(empty);
+        }
 
         hdr.onclick = () => {
           const nowCollapsed = body.classList.toggle("collapsed");
@@ -1841,10 +2055,15 @@
         container.appendChild(sec);
       };
 
-      orderedNames.forEach((gname) => appendGroupSection(gname, "📁", gname, grouped.get(gname)));
+      orderedNames.forEach((gname) => appendGroupSection(gname, "📁", gname, grouped.get(gname), true));
       if (ungrouped.length) {
-        appendGroupSection("__ungrouped__", "📂", "Sin grupo", ungrouped);
+        appendGroupSection("__ungrouped__", "📂", "Sin grupo", ungrouped, false);
       }
+      return;
+    }
+
+    if (!list.length) {
+      container.innerHTML = `<div class="empty-state">No hay equipos que coincidan. Conéctate arriba o pulsa Sincronizar.</div>`;
       return;
     }
 
@@ -2025,13 +2244,14 @@
     const peers = loadPeers();
     const item = peers.find((x) => x.id === editingPeerId);
     if (item) {
-      const nowMs = Date.now();
+      const nowMs = nextTs();
       item.alias = $("m-alias").value.trim() || item.id;
       if ($("m-group")) {
         const nextGroup = $("m-group").value.trim();
         if (nextGroup !== String(item.group || "").trim()) {
           item.group = nextGroup;
           item.group_updated_at = Math.max(Number(item.group_updated_at || 0) + 1, nowMs);
+          if (nextGroup) registerGroupName(nextGroup, nowMs);
         }
       }
       item.relayUrl = $("m-relay").value.trim() || defaultRelayUrl();
@@ -2045,7 +2265,31 @@
     $("modal-backdrop").classList.add("hidden");
   };
 
+  if ($("btn-new-group")) {
+    $("btn-new-group").onclick = () => {
+      const name = prompt("Nombre del nuevo grupo (se sincronizará en todos los Maestros y iPhone):");
+      if (name && name.trim()) {
+        createGroup(name.trim());
+      }
+    };
+  }
+
   $("btn-sync").onclick = () => { triggerCloudSync(); refreshPresence(); };
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !connected) {
+      triggerCloudSync();
+      refreshPresence();
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (!connected) triggerCloudSync();
+  });
+  window.addEventListener("pageshow", () => {
+    if (!connected) {
+      triggerCloudSync();
+      refreshPresence();
+    }
+  });
   setTimeout(triggerCloudSync, 400);
   setTimeout(refreshPresence, 900);
   setInterval(() => {
@@ -2053,7 +2297,7 @@
   }, 8000);
   setInterval(() => {
     if (!connected) triggerCloudSync();
-  }, 25000);
+  }, 10000);
 
   // Banner de instalación PWA solo en iOS Safari cuando aún no está instalada
   const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent);

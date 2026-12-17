@@ -1,4 +1,4 @@
-const CACHE_NAME = "asistencia-ao-v14";
+const CACHE_NAME = "asistencia-ao-v15";
 const ASSETS = ["/", "/crypto.js", "/app.js", "/manifest.json", "/icon-192.png"];
 
 self.addEventListener("install", (event) => {
