@@ -382,9 +382,10 @@ class RelayServer:
         if not _VAULT_ID_RE.match(vault_id) or not auth_token:
             await self._send_json(ws, {"type": "error", "message": "Solicitud de bóveda inválida."})
             return
+        now_ms = int(time.time() * 1000)
         record = self._vaults.get(vault_id)
         if record is None:
-            await self._send_json(ws, {"type": "vault_data", "exists": False})
+            await self._send_json(ws, {"type": "vault_data", "exists": False, "server_time": now_ms})
             return
         if not hmac.compare_digest(str(record.get("auth_token", "")), auth_token):
             await self._send_json(ws, {"type": "error", "message": "Clave de sincronización incorrecta."})
@@ -395,6 +396,7 @@ class RelayServer:
                 "type": "vault_data",
                 "exists": True,
                 "updated_at": int(record.get("updated_at", 0)),
+                "server_time": now_ms,
                 "nonce_b64": str(record.get("nonce_b64", "")),
                 "ciphertext_b64": str(record.get("ciphertext_b64", "")),
             },
@@ -406,6 +408,8 @@ class RelayServer:
         nonce_b64 = str(msg.get("nonce_b64", "")).strip()
         ciphertext_b64 = str(msg.get("ciphertext_b64", "")).strip()
         updated_at = int(msg.get("updated_at", 0) or 0)
+        has_base = "base_updated_at" in msg and msg.get("base_updated_at") is not None
+        base_updated_at = int(msg.get("base_updated_at", 0) or 0) if has_base else 0
 
         if not _VAULT_ID_RE.match(vault_id) or not auth_token or not nonce_b64 or not ciphertext_b64:
             await self._send_json(ws, {"type": "error", "message": "Datos de bóveda incompletos."})
@@ -414,21 +418,40 @@ class RelayServer:
             await self._send_json(ws, {"type": "error", "message": "La agenda excede el tamaño máximo permitido."})
             return
 
+        now_ms = int(time.time() * 1000)
         existing = self._vaults.get(vault_id)
+        existing_ts = 0
         if existing is not None:
             if not hmac.compare_digest(str(existing.get("auth_token", "")), auth_token):
                 await self._send_json(ws, {"type": "error", "message": "Clave de sincronización incorrecta."})
                 return
+            existing_ts = int(existing.get("updated_at", 0) or 0)
+            # Control optimista de concurrencia: si otro Maestro o el iPhone guardó mientras tanto,
+            # devolvemos la versión más reciente para fusionar sin perder ningún grupo ni equipo.
+            if has_base and existing_ts > base_updated_at:
+                await self._send_json(
+                    ws,
+                    {
+                        "type": "vault_conflict",
+                        "exists": True,
+                        "updated_at": existing_ts,
+                        "server_time": now_ms,
+                        "nonce_b64": str(existing.get("nonce_b64", "")),
+                        "ciphertext_b64": str(existing.get("ciphertext_b64", "")),
+                    },
+                )
+                return
 
+        saved_ts = max(now_ms, updated_at, existing_ts + 1)
         record = {
             "auth_token": auth_token,
-            "updated_at": updated_at,
+            "updated_at": saved_ts,
             "nonce_b64": nonce_b64,
             "ciphertext_b64": ciphertext_b64,
         }
         self._vaults[vault_id] = record
         self._persist_vault(vault_id, record)
-        await self._send_json(ws, {"type": "vault_saved", "updated_at": updated_at})
+        await self._send_json(ws, {"type": "vault_saved", "updated_at": saved_ts, "server_time": now_ms})
 
     async def _on_register_host(self, ws: ServerConnection, msg: dict[str, Any]) -> None:
         session_id = normalize_session_id(str(msg.get("session_id", "")))
